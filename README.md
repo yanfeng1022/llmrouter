@@ -8,7 +8,9 @@ Rust + `eframe = 0.27` / egui 桌面大模型路由器。服务只监听 `127.0.
 cargo run --release
 ```
 
-在「供应商与模型」添加上游，选择协议、设置 Base URL 和模型，配置 API Key 后先点「测试连接」。默认 API 监听 `127.0.0.1:8080`。
+在「供应商与模型」可从内置列表选择常用服务商，或添加自定义上游。内置项会预填 Base URL 和协议；仍需按服务商控制台填写模型 ID、API Key，并先点「测试连接」。默认 API 监听 `127.0.0.1:8080`。
+
+内置模板共 20 个：OpenAI、Anthropic、Google Gemini（原生及 OpenAI-compatible）、DeepSeek、OpenRouter、NVIDIA NIM、MiniMax、ModelScope、智谱 BigModel Coding、Kimi Coding、AIHubMix、Agnes AI Hub、阿里云百炼、SiliconFlow、Groq、Mistral AI、xAI Grok、Together AI、Fireworks AI。第三方 Base URL 和协议可能随服务商更新，请以服务商文档为准。
 
 ## 本地 API
 
