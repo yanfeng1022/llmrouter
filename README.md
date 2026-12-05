@@ -1,1 +1,53 @@
-# llmrouter
+# LLM Router
+
+Rust + `eframe = 0.27` / egui 桌面大模型路由器。服务只监听 `127.0.0.1`，提供 OpenAI-compatible Chat Completions API，可将请求转换后转发到 OpenAI-compatible、Anthropic Messages 或 Google Gemini 上游。
+
+## 启动
+
+```bash
+cargo run --release
+```
+
+在「供应商与模型」添加上游，选择协议、设置 Base URL 和模型，配置 API Key 后先点「测试连接」。默认 API 监听 `127.0.0.1:8080`。
+
+## 本地 API
+
+- `GET /health`：本地服务健康状态
+- `GET /v1/models`：上游模型和别名
+- `POST /v1/chat/completions`：OpenAI-compatible 请求
+
+`model: "auto"` 按供应商/模型顺序尝试。公开模型别名可以映射到有序回退目标，目标写作 `Provider/model` 或 `model`。
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Authorization: Bearer YOUR_LOCAL_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"你好"}]}'
+```
+
+设置本地 API Key 后，`/v1/models` 和 `/v1/chat/completions` 要求 `Authorization: Bearer ...`；留空则关闭此鉴权。`/health` 不要求认证。
+
+## 上游协议
+
+- **OpenAI-compatible**：保留 Chat Completions 请求/响应结构，可自定义路径、认证 Header、额外 Header 和代理。
+- **Anthropic Messages**：将常见 system/user/assistant 消息、工具声明与 tool-use 响应转换为 OpenAI-compatible 结构；支持文本 SSE 事件转换。
+- **Google Gemini**：转换常见文本消息、system 指令、generation 参数及 function declarations/calls；支持 `generateContent` 和文本 SSE `streamGenerateContent`。
+
+供应商 Base URL 应按其 API 文档填写。Anthropic 默认路径为 `/v1/messages`；Gemini 会按模型名拼接 `models/{model}:generateContent` 或流式端点。上游测试使用协议对应的 models 列表接口。
+
+**协议适配边界：**当前适配聚焦文本聊天和常见工具调用，不完整转换图片/音频/视频等多模态内容、所有供应商专属参数及工具调用的流式参数片段。各供应商对模型列表、计费字段和 SSE 细节的差异也可能需要单独验证。
+
+## 路由、限额与统计
+
+支持 429、5xx、401/403、408 和连接故障的重试/切换；可配置每上游重试次数、超时、请求体大小、并发数、每分钟请求数、模型白名单和转发 Header 白名单。连续上游故障会冷却 30 秒，避免每次请求都撞上故障供应商。
+
+路由尝试追加写入 JSONL，应用启动时恢复统计；时间线可导出 CSV。Token 用量来自上游 usage；费用按配置的每百万输入/输出 Token 价格估算，不等同供应商账单。流式调用会在完成时尝试读取 usage；客户端中断时可能无法记录尾部用量。
+
+## 密钥和桌面集成
+
+- 上游 Key 和本地网关 Key 存入系统凭据库；导出的 JSON 配置不包含密钥。若凭据库不可用，界面会提示密钥只在当前运行期有效。
+- Unix 配置文件权限设为当前用户读写；仍建议保护配置和日志。不要把敏感令牌放进自定义 Header JSON，因为它会随脱敏配置一同导出。
+- 支持系统托盘菜单：显示/隐藏窗口、启动/停止服务、退出。关闭窗口可选择隐藏到托盘。
+- 支持 Linux XDG Autostart、macOS LaunchAgent 和 Windows 当前用户 Run 项登录自启动；登录启动时以 `--start-minimized` 运行并启动路由服务。平台策略或桌面环境可能阻止托盘/自启动，设置保存时会报告自启动错误。
+
+应用配置和默认 JSONL 路径相对于启动工作目录。配置可在设置页导入/导出；导出路径和日志路径可自行修改。Linux 桌面编译系统托盘依赖时，可能需要安装发行版提供的 AppIndicator/GTK 开发包。
