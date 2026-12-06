@@ -2827,6 +2827,8 @@ dependencies = [
  "futures-util",
  "image",
  "keyring",
+ "pulldown-cmark",
+ "raw-window-handle 0.6.2",
  "reqwest",
  "rfd",
  "serde",

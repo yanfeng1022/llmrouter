@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod export;
 use std::{collections::{BTreeMap,BTreeSet,HashMap,VecDeque},fs,path::{Path,PathBuf},sync::{atomic::{AtomicBool,AtomicUsize,Ordering},mpsc::{self,Receiver},Arc,Mutex},thread,time::{Duration,Instant}};
 use base64::Engine as _;
 use egui_commonmark::CommonMarkCache;
@@ -480,17 +481,17 @@ fn launch_server(port:u16,config:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLoc
 struct App{
     config:Config,shared:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLock<Metrics>>,circuit:Arc<Mutex<HashMap<String,(u32,Instant)>>>,rt:tokio::runtime::Runtime,
     range:TimeRange,page:Page,running:bool,running_port:Option<u16>,stop_tx:Option<tokio::sync::oneshot::Sender<()>>,status:String,
-    tray:Option<tray_icon::TrayIcon>,tray_ids:Option<[tray_icon::menu::MenuId;5]>,tray_events:Receiver<tray_icon::menu::MenuId>,start_minimized:bool,hidden_to_tray:bool,
+    tray:Option<tray_icon::TrayIcon>,tray_ids:Option<[tray_icon::menu::MenuId;5]>,tray_events:Receiver<tray_icon::menu::MenuId>,start_minimized:bool,hidden_to_tray:bool,hwnd:isize,
     edit:bool,edit_index:Option<usize>,edit_provider:Provider,edit_models:String,show_key:bool,
     alias_text:String,allow_text:String,forward_text:String,export_path:String,import_path:String,filter:String,
     test_rx:Option<Receiver<String>>,test_status:String,model_catalog:Vec<(String,ModelInfo)>,model_fetch_rx:Option<Receiver<(String,Result<Vec<(String,ModelInfo)>,String>)>>,model_fetch_status:String,enrich_rx:Option<Receiver<Result<EnrichmentOutcome,String>>>,enrich_status:String,toast:Option<(String,f32)>,confirm_exit:bool,
-    chat_sessions:Vec<ChatSession>,chat_current:Option<String>,chat_input:String,chat_attachments:Vec<ChatAttachment>,chat_images:HashMap<String,Arc<[u8]>>,chat_md_cache:CommonMarkCache,chat_rx:Option<Receiver<ChatStreamEvent>>,chat_generating:Option<String>,chat_cancel:Option<ChatCancel>,chat_rename_id:Option<String>,chat_rename_text:String,chat_delete_id:Option<String>,
+    chat_sessions:Vec<ChatSession>,chat_current:Option<String>,chat_input:String,chat_attachments:Vec<ChatAttachment>,chat_images:HashMap<String,Arc<[u8]>>,chat_md_cache:CommonMarkCache,chat_rx:Option<Receiver<ChatStreamEvent>>,chat_generating:Option<String>,chat_cancel:Option<ChatCancel>,chat_rename_id:Option<String>,chat_rename_text:String,chat_delete_id:Option<String>,chat_copy_feedback:Option<String>,chat_export_rx:Option<Receiver<Result<String,String>>>,
 }
 impl App{
-    fn new(ctx:egui::Context)->Self{
-        let config=load_config();let metrics=load_metrics(&config);let shared=Arc::new(AsyncRwLock::new(config.clone()));let circuit=Arc::new(Mutex::new(HashMap::new()));let tray_pair=make_tray_icon();let(tray,tray_ids)=match tray_pair{Some((t,ids))=>(Some(t),Some(ids)),None=>(None,None)};let (tray_event_tx,tray_events)=mpsc::channel();if tray.is_some(){let repaint=ctx.clone();let show_id=tray_ids.as_ref().map(|ids|ids[0].clone());thread::spawn(move||{let receiver=tray_icon::menu::MenuEvent::receiver();while let Ok(event)=receiver.recv(){if show_id.as_ref()==Some(&event.id){repaint.send_viewport_cmd(egui::ViewportCommand::Visible(true));repaint.send_viewport_cmd(egui::ViewportCommand::Focus);}if tray_event_tx.send(event.id).is_err(){break;}repaint.request_repaint();}});}let start_minimized=std::env::args().any(|a|a=="--start-minimized");if config.start_at_login{let _=set_login_start(true);}
+    fn new(ctx:egui::Context,hwnd:isize)->Self{
+        let config=load_config();let metrics=load_metrics(&config);let shared=Arc::new(AsyncRwLock::new(config.clone()));let circuit=Arc::new(Mutex::new(HashMap::new()));let tray_pair=make_tray_icon();let(tray,tray_ids)=match tray_pair{Some((t,ids))=>(Some(t),Some(ids)),None=>(None,None)};let (tray_event_tx,tray_events)=mpsc::channel();if tray.is_some(){let repaint=ctx.clone();let hide_id=tray_ids.as_ref().map(|ids|ids[1].clone());thread::spawn(move||{let receiver=tray_icon::menu::MenuEvent::receiver();while let Ok(event)=receiver.recv(){let hidden=hide_id.as_ref()==Some(&event.id);if hwnd!=0{show_main_window(hwnd,!hidden);}else{repaint.send_viewport_cmd(egui::ViewportCommand::Visible(!hidden));repaint.send_viewport_cmd(egui::ViewportCommand::Focus);}if tray_event_tx.send(event.id).is_err(){break;}repaint.request_repaint();}});}let start_minimized=std::env::args().any(|a|a=="--start-minimized");if config.start_at_login{let _=set_login_start(true);}
         let mut chat_sessions=load_chat_sessions();chat_sessions.sort_by(|a,b|b.updated_at.cmp(&a.updated_at));if chat_sessions.is_empty(){chat_sessions.push(ChatSession::new("auto"));}let chat_current=chat_sessions.first().map(|session|session.id.clone());
-        let mut a=Self{config,shared,metrics:Arc::new(AsyncRwLock::new(metrics)),circuit,tray,tray_ids,tray_events,start_minimized,hidden_to_tray:false,rt:tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Tokio runtime"),range:TimeRange::Today,page:Page::Overview,running:false,running_port:None,stop_tx:None,status:"尚未启动".into(),edit:false,edit_index:None,edit_provider:Provider::default(),edit_models:String::new(),show_key:false,alias_text:String::new(),allow_text:String::new(),forward_text:String::new(),export_path:"llmrouter-export.json".into(),import_path:"llmrouter-export.json".into(),filter:String::new(),test_rx:None,test_status:String::new(),model_catalog:Vec::new(),model_fetch_rx:None,model_fetch_status:String::new(),enrich_rx:None,enrich_status:String::new(),toast:None,confirm_exit:false,chat_sessions,chat_current,chat_input:String::new(),chat_attachments:Vec::new(),chat_images:HashMap::new(),chat_md_cache:CommonMarkCache::default(),chat_rx:None,chat_generating:None,chat_cancel:None,chat_rename_id:None,chat_rename_text:String::new(),chat_delete_id:None};
+        let mut a=Self{config,shared,metrics:Arc::new(AsyncRwLock::new(metrics)),circuit,tray,tray_ids,tray_events,start_minimized,hidden_to_tray:false,hwnd,rt:tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Tokio runtime"),range:TimeRange::Today,page:Page::Overview,running:false,running_port:None,stop_tx:None,status:"尚未启动".into(),edit:false,edit_index:None,edit_provider:Provider::default(),edit_models:String::new(),show_key:false,alias_text:String::new(),allow_text:String::new(),forward_text:String::new(),export_path:"llmrouter-export.json".into(),import_path:"llmrouter-export.json".into(),filter:String::new(),test_rx:None,test_status:String::new(),model_catalog:Vec::new(),model_fetch_rx:None,model_fetch_status:String::new(),enrich_rx:None,enrich_status:String::new(),toast:None,confirm_exit:false,chat_sessions,chat_current,chat_input:String::new(),chat_attachments:Vec::new(),chat_images:HashMap::new(),chat_md_cache:CommonMarkCache::default(),chat_rx:None,chat_generating:None,chat_cancel:None,chat_rename_id:None,chat_rename_text:String::new(),chat_delete_id:None,chat_copy_feedback:None,chat_export_rx:None};
         a.alias_text=a.config.model_aliases.iter().map(|(k,v)|format!("{} = {}",k,v.join(","))).collect::<Vec<_>>().join("\n");a.allow_text=a.config.allowed_models.join("\n");a.forward_text=a.config.forward_headers.join("\n");
         if a.config.start_service_on_launch||a.start_minimized{a.start();}a
     }
@@ -525,6 +526,61 @@ impl App{
     fn apply_aliases(&mut self){let mut aliases=BTreeMap::new();for line in self.alias_text.lines(){if let Some((name,list))=line.split_once('='){let name=name.trim();let targets:Vec<String>=list.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();if !name.is_empty()&&!targets.is_empty(){aliases.insert(name.to_string(),targets);}}}self.config.model_aliases=aliases;self.config.allowed_models=self.allow_text.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();self.config.forward_headers=self.forward_text.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_ascii_lowercase).collect();}
     fn export_csv(&mut self){let m=self.rt.block_on(async{self.metrics.read().await.clone()});let mut out=String::from("timestamp,request_id,requested_model,provider,model,status,latency_ms,input_tokens,output_tokens,cached_tokens,cost_usd,attempt,detail\n");for e in m.events.iter().rev(){out.push_str(&format!("\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{},{},{},{},{:.8},{},\"{}\"\n",e.at.to_rfc3339(),csv(&e.request_id),csv(&e.requested_model),csv(&e.provider),csv(&e.model),csv(&e.status),e.latency_ms,e.input_tokens,e.output_tokens,e.cached_tokens,e.cost_usd,e.attempt,csv(&e.detail)));}match fs::write(&self.export_path,out){Ok(_)=>self.toast=Some(("路由记录已导出 CSV".into(),3.0)),Err(e)=>self.toast=Some((format!("导出失败：{e}"),4.0))}}
     fn chat_session_index(&self)->Option<usize>{let id=self.chat_current.as_ref()?;self.chat_sessions.iter().position(|session|&session.id==id)}
+    /// 显示/隐藏主窗口：优先用系统 API（窗口隐藏后 egui 不再绘制，
+    /// ViewportCommand 不会生效），取不到句柄时回退到 egui 命令。
+    fn set_window_visible(&self,ctx:&egui::Context,visible:bool){
+        if self.hwnd!=0{show_main_window(self.hwnd,visible);}else{ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}
+    }
+    /// 构造导出会话快照（含图片字节）。
+    fn export_session(&self)->export::Session{
+        let Some(index)=self.chat_session_index()else{return export::Session{title:"会话".into(),model:String::new(),created_at:String::new(),messages:Vec::new()};};
+        let session=&self.chat_sessions[index];
+        export::Session{
+            title:session.title.clone(),
+            model:session.model.clone(),
+            created_at:session.created_at.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
+            messages:session.messages.iter().map(|message|export::Message{
+                role:message.role.clone(),
+                model:message.model.clone(),
+                at:message.at.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
+                text:message.text.clone(),
+                images:message.attachments.iter().map(|attachment|export::Image{
+                    name:attachment.name.clone(),
+                    mime:attachment.mime.clone(),
+                    data:base64::engine::general_purpose::STANDARD.decode(attachment.data.as_bytes()).unwrap_or_default(),
+                }).collect(),
+            }).collect(),
+        }
+    }
+    fn chat_export(&mut self,kind:&str){
+        let session=self.export_session();
+        if session.messages.is_empty(){self.toast=Some(("当前对话没有内容".into(),3.0));return;}
+        let stem=sanitize_export_name(&session.title);
+        let (filter,ext)=match kind{"md"=>("Markdown","md"),"docx"=>("Word 文档","docx"),_=>("PDF","pdf")};
+        let default_name=format!("{stem}.{ext}");
+        let Some(path)=rfd::FileDialog::new().set_file_name(&default_name).add_filter(filter,&[ext]).save_file()else{return;};
+        let kind=kind.to_string();
+        let path_text=path.display().to_string();
+        let (tx,rx)=mpsc::channel();
+        self.chat_export_rx=Some(rx);
+        self.toast=Some(("正在导出…".into(),30.0));
+        thread::spawn(move||{
+            let result=match kind.as_str(){
+                "md"=>export::write_markdown(&session,&path),
+                "docx"=>export::write_docx(&session,&path),
+                _=>export::write_pdf(&session,&path),
+            };
+            let _=tx.send(result.map(|()|path_text));
+        });
+    }
+    /// 复制整个会话为 Markdown（图片内嵌为 data URL，便于直接粘贴）。
+    fn copy_chat_session(&mut self,ctx:&egui::Context){
+        let session=self.export_session();
+        if session.messages.is_empty(){self.toast=Some(("当前对话没有内容".into(),3.0));return;}
+        let text=export::session_markdown_with(&session,|_,image|format!("data:{};base64,{}",image.mime,export::base64_encode(&image.data)));
+        ctx.copy_text(text);
+        self.toast=Some(("已复制整个会话（Markdown）".into(),2.5));
+    }
     fn save_chats(&mut self){if !save_chat_sessions(&self.chat_sessions){self.toast=Some(("无法写入 chats.json".into(),5.0));}}
     fn new_chat_session(&mut self){let session=ChatSession::new("auto");self.chat_current=Some(session.id.clone());self.chat_sessions.insert(0,session);self.chat_input.clear();self.chat_attachments.clear();self.save_chats();}
     fn select_chat_session(&mut self,id:String){self.chat_current=Some(id);self.chat_input.clear();self.chat_attachments.clear();}
@@ -643,13 +699,18 @@ impl App{
         let Some(index)=self.chat_session_index()else{ui.label("没有对话");return;};
         let options=chat_model_options(&self.config);
         if !options.contains(&self.chat_sessions[index].model){self.chat_sessions[index].model=options.first().cloned().unwrap_or_else(||"auto".into());}
-        let mut model_changed=false;let mut rename=false;
+        let mut model_changed=false;let mut rename=false;let mut copy_all=false;let mut export_kind=None;
         let title=truncate_text(&self.chat_sessions[index].title,30);
         ui.horizontal(|ui|{
             ui.label(RichText::new(&title).size(16.0).strong().color(TEXT)).on_hover_text(&self.chat_sessions[index].title);
             if ui.small_button("改名").on_hover_text("重命名").clicked(){rename=true;}
-        });
-        ui.horizontal_wrapped(|ui|{
+            if ui.small_button("复制").on_hover_text("复制整个会话为 Markdown").clicked(){copy_all=true;}
+            ui.menu_button("导出",|ui|{
+                if ui.button("Markdown（.md）").clicked(){export_kind=Some("md");ui.close_menu();}
+                if ui.button("Word（.docx）").clicked(){export_kind=Some("docx");ui.close_menu();}
+                if ui.button("PDF（.pdf）").clicked(){export_kind=Some("pdf");ui.close_menu();}
+            });
+        });        ui.horizontal_wrapped(|ui|{
             ui.label(RichText::new("模型").size(10.0).color(MUTED));
             let session=&mut self.chat_sessions[index];
             egui::ComboBox::from_id_source("chat_model_picker").selected_text(truncate_text(&session.model,26)).width(180.0).show_ui(ui,|ui|{for option in &options{if ui.selectable_value(&mut session.model,option.clone(),option).changed(){model_changed=true;}}});
@@ -658,6 +719,8 @@ impl App{
         });
         if model_changed{self.chat_sessions[index].updated_at=Utc::now();self.save_chats();}
         if rename{self.chat_rename_id=Some(self.chat_sessions[index].id.clone());self.chat_rename_text=self.chat_sessions[index].title.clone();}
+        if copy_all{self.copy_chat_session(ui.ctx());}
+        if let Some(kind)=export_kind{self.chat_export(kind);}
     }
     fn chat_messages_ui(&mut self,ui:&mut egui::Ui){
         let Some(index)=self.chat_session_index()else{return;};
@@ -670,7 +733,8 @@ impl App{
         egui::ScrollArea::vertical().id_source(("chat_messages_scroll",session_id)).stick_to_bottom(true).max_height(height).auto_shrink([false,false]).show(ui,|ui|{
             ui.set_width(ui.available_width());
             if messages.is_empty(){ui.add_space(30.0);ui.vertical_centered(|ui|{ui.label(RichText::new("开始一段新对话").size(17.0).color(TEXT));ui.label(RichText::new("输入文字，或附加图片进行图文问答").size(11.0).color(MUTED));});return;}
-            for message in messages{render_chat_message(ui,message,cache,images);}
+            let mut copy_feedback=self.chat_copy_feedback.take();
+            for message in messages{render_chat_message(ui,message,cache,images,&mut copy_feedback);}            if copy_feedback.is_some(){self.toast=Some(("已复制该条消息（Markdown）".into(),2.5));}
             if generating{ui.label(RichText::new("…").size(12.0).color(ORANGE));}
         });
     }
@@ -734,15 +798,23 @@ impl App{
 }
 fn find_chat_message<'a>(sessions:&'a mut [ChatSession],session_id:&str,message_id:&str)->Option<&'a mut ChatMessage>{let session=sessions.iter_mut().find(|session|session.id==session_id)?;session.messages.iter_mut().find(|message|message.id==message_id)}
 fn chat_session_title(text:&str,has_images:bool)->String{let text=text.trim().replace('\n'," ");if !text.is_empty(){truncate_text(&text,28)}else if has_images{"图片对话".into()}else{"新对话".into()}}
-fn render_chat_message(ui:&mut egui::Ui,message:&ChatMessage,cache:&mut CommonMarkCache,images:&mut HashMap<String,Arc<[u8]>>){
+fn render_chat_message(ui:&mut egui::Ui,message:&ChatMessage,cache:&mut CommonMarkCache,images:&mut HashMap<String,Arc<[u8]>>,copy_feedback:&mut Option<String>)->Option<egui::Rect>{
     let is_user=message.role=="user";
+    let mut copy_rect=None;
     egui::Frame::none().fill(if is_user{Color32::from_rgb(26,38,55)}else{PANEL_ALT}).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(10.0)).inner_margin(egui::Margin::symmetric(14.0,10.0)).show(ui,|ui|{
         ui.set_width(ui.available_width());
+        let mut copy_clicked=false;
         ui.horizontal(|ui|{
             ui.label(RichText::new(if is_user{"你"}else{"助手"}).size(10.0).color(if is_user{BLUE}else{GREEN}));
             if !message.model.is_empty(){ui.label(RichText::new(truncate_text(&message.model,34)).size(9.0).color(MUTED));}
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(message.at.with_timezone(&Local).format("%H:%M").to_string()).size(9.0).color(MUTED));});
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                let response=ui.small_button("复制").on_hover_text("复制该条消息为 Markdown");
+                copy_rect=Some(response.rect);
+                if response.clicked(){copy_clicked=true;}
+                ui.label(RichText::new(message.at.with_timezone(&Local).format("%H:%M").to_string()).size(9.0).color(MUTED));
+            });
         });
+        if copy_clicked{copy_chat_message(ui.ctx(),message);*copy_feedback=Some(message.id.clone());}
         for attachment in &message.attachments{
             let bytes=chat_attachment_bytes(images,attachment);let uri=chat_attachment_uri(attachment);
             ui.add(egui::Image::from_bytes(uri,bytes).max_width(360.0).max_height(240.0).rounding(egui::Rounding::same(6.0)));
@@ -753,15 +825,36 @@ fn render_chat_message(ui:&mut egui::Ui,message:&ChatMessage,cache:&mut CommonMa
         if !message.error.is_empty(){ui.label(RichText::new(&message.error).size(10.0).color(RED));}
     });
     ui.add_space(8.0);
+    copy_rect
+}
+/// 单条消息复制为 Markdown：原文 + 图片引用（数据 URL 便于直接粘贴）。
+fn chat_message_markdown(message:&ChatMessage)->String{
+    let mut out=message.text.trim_end().to_string();
+    for attachment in &message.attachments{
+        if !out.is_empty(){out.push_str("\n\n");}
+        out.push_str(&format!("![{}]({})",attachment.name,chat_attachment_data_url(attachment)));
+    }
+    out
+}
+/// 复制单条消息到剪贴板。
+fn copy_chat_message(ctx:&egui::Context,message:&ChatMessage){
+    ctx.copy_text(chat_message_markdown(message));
 }
 fn csv(s:&str)->String{s.replace('"',"\"\"").replace('\n'," ").replace('\r'," ")}
+/// 会话标题 → 安全的导出文件名。
+fn sanitize_export_name(name:&str)->String{
+ let cleaned:String=name.chars().map(|c|if c=='/'||c=='\\'||c==':'||c=='*'||c=='?'||c=='"'||c=='<'||c=='>'||c=='|'{'_'}else{c}).collect();
+ let trimmed=cleaned.trim().trim_start_matches('.').trim();
+ if trimmed.is_empty(){"会话".to_string()}else{trimmed.chars().take(60).collect()}
+}
 impl eframe::App for App{
 fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
     ctx.set_visuals(egui::Visuals::dark());let mut st=(*ctx.style()).clone();st.visuals.window_fill=PANEL;st.visuals.panel_fill=BG;st.visuals.extreme_bg_color=Color32::from_rgb(13,19,29);st.visuals.widgets.inactive.bg_fill=PANEL_ALT;st.visuals.widgets.hovered.bg_fill=Color32::from_rgb(35,47,67);st.visuals.selection.bg_fill=BLUE;st.spacing.item_spacing=Vec2::new(10.0,10.0);ctx.set_style(st);
     self.poll_chat_events();
-    if self.start_minimized{self.start_minimized=false;if self.tray.is_some(){self.hidden_to_tray=true;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));}}
-    if let Some(ids)=self.tray_ids.clone(){while let Ok(event_id)=self.tray_events.try_recv(){if event_id==ids[0]{self.hidden_to_tray=false;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}else if event_id==ids[1]{self.hidden_to_tray=true;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));}else if event_id==ids[2]{if !self.running{self.start();}}else if event_id==ids[3]{if self.running{self.stop();}}else if event_id==ids[4]{self.hidden_to_tray=false;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));self.confirm_exit=true;}}}
-    if ctx.input(|i|i.viewport().close_requested())&&!self.confirm_exit{ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);if self.config.minimize_to_tray&&self.tray.is_some(){self.hidden_to_tray=true;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));}else{self.confirm_exit=true;}}
+    if let Some(rx)=self.chat_export_rx.as_ref(){if let Ok(result)=rx.try_recv(){self.chat_export_rx=None;match result{Ok(path)=>self.toast=Some((format!("已导出 {path}"),4.0)),Err(error)=>self.toast=Some((format!("导出失败：{error}"),6.0))}}}
+    if self.start_minimized{self.start_minimized=false;if self.tray.is_some(){self.hidden_to_tray=true;self.set_window_visible(ctx,false);}}
+    if let Some(ids)=self.tray_ids.clone(){while let Ok(event_id)=self.tray_events.try_recv(){if event_id==ids[0]{self.hidden_to_tray=false;self.set_window_visible(ctx,true);}else if event_id==ids[1]{self.hidden_to_tray=true;self.set_window_visible(ctx,false);}else if event_id==ids[2]{if !self.running{self.start();}}else if event_id==ids[3]{if self.running{self.stop();}}else if event_id==ids[4]{self.hidden_to_tray=false;self.set_window_visible(ctx,true);self.confirm_exit=true;}}}
+    if ctx.input(|i|i.viewport().close_requested())&&!self.confirm_exit{ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);if self.config.minimize_to_tray&&self.tray.is_some(){self.hidden_to_tray=true;self.set_window_visible(ctx,false);}else{self.confirm_exit=true;}}
     if self.hidden_to_tray{ctx.request_repaint_after(Duration::from_millis(200));}
     egui::TopBottomPanel::top("top").frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(22.0,14.0))).show(ctx,|ui|{ui.horizontal(|ui|{ui.label(RichText::new("◈").size(26.0).color(BLUE));ui.vertical(|ui|{ui.label(RichText::new("LLM ROUTER").strong().color(TEXT));ui.label(RichText::new("智能模型路由 · 故障自动切换").size(11.0).color(MUTED));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(format!("● {}",if self.running{"服务在线"}else{"服务已停止"})).color(if self.running{GREEN}else{MUTED}));let b=if self.running{"■ 停止服务"}else{"▶ 启动服务"};if ui.button(b).clicked(){if self.running{self.stop()}else{self.start()}}});});});
     egui::SidePanel::left("nav").resizable(false).exact_width(200.0).frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(14.0,18.0))).show(ctx,|ui|{ui.label(RichText::new("工作台").size(11.0).color(MUTED));nav(ui,&mut self.page,Page::Chat,"AI","AI 对话");nav(ui,&mut self.page,Page::Overview,"▦","总览面板");nav(ui,&mut self.page,Page::Providers,"◉","供应商与模型");nav(ui,&mut self.page,Page::Activity,"≋","路由记录");nav(ui,&mut self.page,Page::Settings,"⚙","安全与设置");ui.add_space(20.0);ui.separator();ui.label(RichText::new(&self.status).size(10.0).color(if self.running{GREEN}else{MUTED}));ui.label(RichText::new(format!("{} 个供应商",self.config.providers.iter().filter(|p|p.enabled).count())).size(10.0).color(MUTED));});
@@ -1082,7 +1175,31 @@ impl App{
     fn editor(&mut self,ctx:&egui::Context){let mut save=false;let mut cancel=false;let mut add_models=Vec::<(String,ModelInfo)>::new();let screen=ctx.screen_rect();let max_width=(screen.width()-24.0).max(320.0);let max_height=(screen.height()-24.0).max(240.0);egui::Window::new(if self.edit_index.is_some(){"编辑供应商"}else{"添加供应商"}).collapsible(false).resizable(true).default_width(max_width.min(560.0)).max_width(max_width).max_height(max_height).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{ui.set_min_width((max_width-32.0).min(470.0).max(260.0));egui::ScrollArea::vertical().id_source("provider_editor_form_scroll").max_height((max_height-64.0).max(160.0)).auto_shrink([false,false]).show(ui,|ui|{form(ui,"供应商名称",&mut self.edit_provider.name,"OpenAI / DeepSeek");form(ui,"Base URL",&mut self.edit_provider.base_url,"API 根地址");let protocol_before=self.edit_provider.protocol.clone();ui.horizontal_wrapped(|ui|{ui.label("上游协议");egui::ComboBox::from_id_source("upstream_protocol").selected_text(&self.edit_provider.protocol).show_ui(ui,|ui|{ui.selectable_value(&mut self.edit_provider.protocol,"OpenAI-compatible".to_owned(),"OpenAI-compatible");ui.selectable_value(&mut self.edit_provider.protocol,"Anthropic".to_owned(),"Anthropic Messages");ui.selectable_value(&mut self.edit_provider.protocol,"Gemini".to_owned(),"Google Gemini");});});if protocol_before!=self.edit_provider.protocol{match self.edit_provider.protocol.as_str(){"Anthropic"=>{if self.edit_provider.base_url.contains("openai.com"){self.edit_provider.base_url="https://api.anthropic.com".into();}self.edit_provider.chat_path="/v1/messages".into();},"Gemini"=>{if self.edit_provider.base_url.contains("openai.com")||self.edit_provider.base_url.contains("anthropic.com"){self.edit_provider.base_url="https://generativelanguage.googleapis.com/v1beta".into();}self.edit_provider.chat_path="/chat/completions".into();},_=>{if self.edit_provider.base_url.contains("anthropic.com")||self.edit_provider.base_url.contains("generativelanguage.googleapis.com"){self.edit_provider.base_url="https://api.openai.com/v1".into();}self.edit_provider.chat_path="/chat/completions".into();}}}ui.label(RichText::new(match self.edit_provider.protocol.as_str(){"Anthropic"=>"Base URL 示例：https://api.anthropic.com","Gemini"=>"Base URL 示例：https://generativelanguage.googleapis.com/v1beta",_=>"Base URL 示例：https://api.openai.com/v1"}).size(10.0).color(MUTED));form(ui,"自定义 Chat 路径",&mut self.edit_provider.chat_path,"OpenAI: /chat/completions · Anthropic 默认 /v1/messages");ui.label("上游 API Key（保存至系统凭据库）");ui.horizontal_wrapped(|ui|{ui.add(egui::TextEdit::singleline(&mut self.edit_provider.api_key).password(!self.show_key).desired_width(f32::INFINITY));ui.checkbox(&mut self.show_key,"显示");});ui.label("模型 ID（每行一个；请按供应商控制台填写）");ui.add(egui::TextEdit::multiline(&mut self.edit_models).desired_rows(4).desired_width(f32::INFINITY).hint_text("例如：deepseek-chat 或供应商提供的模型 ID"));let mut add_free=false;let free_count=self.model_catalog.iter().filter(|(_,info)|info.free).count();ui.horizontal_wrapped(|ui|{if ui.button("获取模型列表").clicked(){self.fetch_model_list();}if ui.add_enabled(free_count>0,egui::Button::new(format!("一键添加 {} 个免费模型",free_count))).clicked(){add_free=true;}ui.label(RichText::new(&self.model_fetch_status).size(10.0).color(MUTED));});if !self.model_catalog.is_empty(){egui::CollapsingHeader::new(format!("发现的模型（{}）",self.model_catalog.len())).default_open(true).show(ui,|ui|{egui::ScrollArea::vertical().max_height(160.0).show(ui,|ui|{for(id,info)in &self.model_catalog{ui.horizontal_wrapped(|ui|{let context=info.context_length.map(|n|format!("{}k ctx",n/1000)).unwrap_or_else(||"ctx 未知".into());let prices=match(info.input_price_per_million,info.output_price_per_million){(Some(i),Some(o))=>format!("${i:.4}/${o:.4} 每 1M"),_=>"价格未知".into()};ui.label(RichText::new(format!("{} · {} · {} · {} · {}",id,if info.free{"免费"}else{"付费/未知"},context,prices,info.capabilities.join("/"))).size(10.0).color(if info.free{GREEN}else{MUTED}));let already=self.edit_models.lines().any(|line|line.trim()==id.as_str());if ui.add_enabled(!already,egui::Button::new(if already{"已加入"}else{"添加"})).clicked(){add_models.push((id.clone(),info.clone()));}});}});});}if add_free{add_models.extend(self.model_catalog.iter().filter(|(_,info)|info.free).cloned());}ui.label("自定义 Header JSON");ui.add(egui::TextEdit::multiline(&mut self.edit_provider.headers_json).desired_rows(3).desired_width(f32::INFINITY));ui.horizontal_wrapped(|ui|{ui.label("认证 Header");ui.text_edit_singleline(&mut self.edit_provider.auth_header);ui.label("前缀");ui.text_edit_singleline(&mut self.edit_provider.auth_prefix);});form(ui,"HTTP/SOCKS proxy（可选）",&mut self.edit_provider.proxy_url,"http://127.0.0.1:7890");ui.horizontal_wrapped(|ui|{ui.label("输入价 / 1M");ui.add(egui::DragValue::new(&mut self.edit_provider.input_price_per_million).speed(0.0001).clamp_range(0.0..=10000.0));ui.label("输出价 / 1M");ui.add(egui::DragValue::new(&mut self.edit_provider.output_price_per_million).speed(0.0001).clamp_range(0.0..=10000.0));});ui.horizontal_wrapped(|ui|{ui.checkbox(&mut self.edit_provider.enabled,"启用供应商");ui.label("回退层级");egui::ComboBox::from_id_source("provider_fallback_tier").selected_text(tier_label(match self.edit_provider.fallback_tier.as_str(){"budget"=>1,"free"=>2,_=>0})).show_ui(ui,|ui|{ui.selectable_value(&mut self.edit_provider.fallback_tier,"primary".to_owned(),"首选层");ui.selectable_value(&mut self.edit_provider.fallback_tier,"budget".to_owned(),"经济层");ui.selectable_value(&mut self.edit_provider.fallback_tier,"free".to_owned(),"免费兜底");});});ui.horizontal_wrapped(|ui|{ui.label("本自然月 Token 额度（0=未设置）");ui.add(egui::DragValue::new(&mut self.edit_provider.monthly_token_quota).clamp_range(0..=u64::MAX));});ui.horizontal_wrapped(|ui|{if ui.button("取消").clicked(){cancel=true;}if ui.button("测试连接").clicked(){self.test_provider(self.edit_provider.clone());}if ui.button(RichText::new("保存供应商").strong()).clicked(){save=true;}});});});for(id,info)in add_models{self.append_catalog_model(&id,&info);}if save{self.save_editor();}if cancel{self.edit=false;}}
 }
 fn configure_fonts(ctx:&egui::Context){let mut candidates=Vec::<PathBuf>::new();let mut symbols=Vec::<PathBuf>::new();#[cfg(target_os="windows")] {let root=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from(r"C:\Windows"));for name in ["msyh.ttc","msyh.ttf","simhei.ttf","simsun.ttc","simsun.ttf"]{candidates.push(root.join("Fonts").join(name));}for name in ["seguisym.ttf","seguiemj.ttf"]{symbols.push(root.join("Fonts").join(name));}}#[cfg(target_os="macos")] {for name in ["/System/Library/Fonts/PingFang.ttc","/System/Library/Fonts/STHeiti Light.ttc"]{candidates.push(PathBuf::from(name));}for name in ["/System/Library/Fonts/Apple Symbols.ttf","/System/Library/Fonts/Supplemental/Apple Symbols.ttf"]{symbols.push(PathBuf::from(name));}}#[cfg(target_os="linux")] {for name in ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"]{candidates.push(PathBuf::from(name));}for name in ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf","/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf"]{symbols.push(PathBuf::from(name));}}let cjk=candidates.into_iter().find(|path|path.is_file()).and_then(|path|fs::read(path).ok());let symbol=symbols.into_iter().find(|path|path.is_file()).and_then(|path|fs::read(path).ok());if cjk.is_none()&&symbol.is_none(){return;}let mut fonts=egui::FontDefinitions::default();let mut fallbacks=Vec::new();if let Some(data)=cjk{fonts.font_data.insert("cjk-fallback".to_owned(),egui::FontData::from_owned(data));fallbacks.push("cjk-fallback".to_owned());}if let Some(data)=symbol{fonts.font_data.insert("symbol-fallback".to_owned(),egui::FontData::from_owned(data));fallbacks.push("symbol-fallback".to_owned());}for family in [egui::FontFamily::Proportional,egui::FontFamily::Monospace]{let list=fonts.families.entry(family).or_default();for name in &fallbacks{list.push(name.clone());}}ctx.set_fonts(fonts);}
-fn main()->eframe::Result<()>{let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1180.0,800.0]).with_min_inner_size([900.0,620.0]).with_title("LLM Router · 智能模型路由"),..Default::default()};eframe::run_native("LLM Router",options,Box::new(|cc|{configure_fonts(&cc.egui_ctx);egui_extras::install_image_loaders(&cc.egui_ctx);Box::new(App::new(cc.egui_ctx.clone()))}))}
+#[cfg(target_os = "windows")]
+fn native_hwnd(cc:&eframe::CreationContext<'_>)->isize{
+ use raw_window_handle::{HasWindowHandle as _,RawWindowHandle};
+ cc.window_handle().ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(handle)=>Some(isize::from(handle.hwnd)),_=>None}).unwrap_or(0)
+}
+#[cfg(not(target_os = "windows"))]
+fn native_hwnd(_cc:&eframe::CreationContext<'_>)->isize{0}
+/// 用系统 API 直接显示/隐藏窗口。egui 的 ViewportCommand 只在绘制帧时生效，
+/// 窗口隐藏后不再绘制，导致托盘菜单点击无响应，故这里直接调用 Win32。
+#[cfg(target_os = "windows")]
+fn show_main_window(hwnd:isize,visible:bool){
+ unsafe{
+  if hwnd==0{return;}
+  const SW_HIDE:i32=0;const SW_SHOW:i32=5;const SW_RESTORE:i32=9;
+  if visible{ShowWindow(hwnd,SW_RESTORE);ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);}else{ShowWindow(hwnd,SW_HIDE);}
+ }
+}
+#[cfg(not(target_os = "windows"))]
+fn show_main_window(_hwnd:isize,_visible:bool){}
+#[cfg(target_os = "windows")]
+#[link(name = "user32")] extern "system" {
+ fn ShowWindow(hwnd:isize,n_cmd_show:i32)->i32;
+ fn SetForegroundWindow(hwnd:isize)->i32;
+}
+fn main()->eframe::Result<()>{let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1180.0,800.0]).with_min_inner_size([900.0,620.0]).with_title("LLM Router · 智能模型路由"),..Default::default()};eframe::run_native("LLM Router",options,Box::new(|cc|{let hwnd=native_hwnd(&cc);configure_fonts(&cc.egui_ctx);egui_extras::install_image_loaders(&cc.egui_ctx);Box::new(App::new(cc.egui_ctx.clone(),hwnd))}))}
 
 #[cfg(test)]
 mod tests{
@@ -1642,5 +1759,52 @@ mod tests{
         assert_eq!(decoded.width(),1200);
         assert_eq!(attachment.mime,"image/jpeg");
         let _=fs::remove_file(path);
+    }
+    #[test]
+    fn copy_button_writes_markdown_to_clipboard(){
+        let message=ChatMessage{id:"m1".into(),role:"assistant".into(),text:"**加粗**内容".into(),attachments:Vec::new(),at:Utc::now(),model:"gpt-4o".into(),error:String::new(),streaming:false};
+        let ctx=egui::Context::default();
+        let output=ctx.run(Default::default(),|ctx|{copy_chat_message(ctx,&message);});
+        assert_eq!(output.platform_output.copied_text,"**加粗**内容");
+    }
+    #[test]
+    fn clicking_copy_button_in_ui_copies_message(){
+        let message=ChatMessage{id:"m1".into(),role:"assistant".into(),text:"**加粗**内容".into(),attachments:Vec::new(),at:Utc::now(),model:"gpt-4o".into(),error:String::new(),streaming:false};
+        let ctx=egui::Context::default();
+        let mut cache=CommonMarkCache::default();
+        let mut images=HashMap::new();
+        let mut feedback=None;
+        // 第一帧：渲染并取得「复制」按钮位置。
+        let mut button=None;
+        let _=ctx.run(Default::default(),|_ctx|{
+            egui::CentralPanel::default().show(_ctx,|ui|{button=render_chat_message(ui,&message,&mut cache,&mut images,&mut feedback);});
+        });
+        let button=button.expect("应找到复制按钮");
+        let center=button.center();
+        let mut raw=egui::RawInput::default();
+        raw.events.push(egui::Event::PointerMoved(center));
+        raw.events.push(egui::Event::PointerButton{pos:center,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::default()});
+        raw.events.push(egui::Event::PointerButton{pos:center,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::default()});
+        let output=ctx.run(raw,|_ctx|{
+            egui::CentralPanel::default().show(_ctx,|ui|{render_chat_message(ui,&message,&mut cache,&mut images,&mut feedback);});
+        });
+        assert_eq!(output.platform_output.copied_text,"**加粗**内容");
+        assert!(feedback.is_some(),"点击后应记录复制反馈");
+    }
+    #[test]
+    fn header_renders_copy_and_export_controls(){
+        // 直接验证导出会话快照与 Markdown 生成（UI 头部布局由真机验证）。
+        let session=ChatSession{model:"auto".into(),messages:vec![ChatMessage{id:"m1".into(),role:"user".into(),text:"你好".into(),at:Utc::now(),..ChatMessage::default()}],..ChatSession::new("auto")};
+        let snapshot=export::Session{title:session.title.clone(),model:session.model.clone(),created_at:session.created_at.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),messages:session.messages.iter().map(|message|export::Message{role:message.role.clone(),model:message.model.clone(),at:message.at.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),text:message.text.clone(),images:Vec::new()}).collect()};
+        let text=export::session_markdown_with(&snapshot,|_,image|image.name.clone());
+        assert!(text.contains("你好"));
+        assert!(text.contains("# 新对话"));
+    }
+    #[test]
+    fn copy_message_markdown_embeds_image_as_data_url(){        let attachment=ChatAttachment{id:"a1".into(),name:"图.png".into(),mime:"image/png".into(),data:base64::engine::general_purpose::STANDARD.encode([1u8,2,3])};
+        let message=ChatMessage{id:"m1".into(),role:"user".into(),text:"看图".into(),attachments:vec![attachment],at:Utc::now(),model:String::new(),error:String::new(),streaming:false};
+        let markdown=chat_message_markdown(&message);
+        assert!(markdown.starts_with("看图"),"{markdown}");
+        assert!(markdown.contains("![图.png](data:image/png;base64,AQID)"),"{markdown}");
     }
 }

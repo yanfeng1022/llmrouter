@@ -21,8 +21,10 @@ url = "2"
 tray-icon = { version = "0.19", default-features = false }
 base64 = "0.22"
 egui_commonmark = { version = "0.15", features = ["fetch"] }
+pulldown-cmark = { version = "0.10", default-features = false }
 egui_extras = { version = "0.27", features = ["image", "http"] }
 image = { version = "0.24", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+raw-window-handle = "0.6"
 rfd = "0.14"
 
 
