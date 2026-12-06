@@ -14,7 +14,7 @@ axum = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "socks"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
 futures-util = "0.3"
-keyring = "3"
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
 uuid = { version = "1", features = ["v4"] }
 async-stream = "0.3"
 url = "2"

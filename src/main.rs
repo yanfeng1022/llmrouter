@@ -34,20 +34,22 @@ impl Default for Config{fn default()->Self{Self{listen_port:8080,providers:vec![
 #[derive(Clone,Serialize,Deserialize)]#[serde(default)]struct RouteEvent{at:DateTime<Utc>,requested_model:String,provider:String,model:String,status:String,latency_ms:u64,tokens:u64,input_tokens:u64,output_tokens:u64,cost_usd:f64,attempt:u32,new_request:bool,success:bool,fallback:bool,detail:String}
 impl Default for RouteEvent{fn default()->Self{Self{at:Utc::now(),requested_model:String::new(),provider:String::new(),model:String::new(),status:String::new(),latency_ms:0,tokens:0,input_tokens:0,output_tokens:0,cost_usd:0.0,attempt:0,new_request:false,success:false,fallback:false,detail:String::new()}}}
 #[derive(Default,Clone)]struct Metrics{requests:u64,successful:u64,failed_attempts:u64,fallbacks:u64,input_tokens:u64,output_tokens:u64,cost_usd:f64,monthly_tokens_by_provider:HashMap<String,u64>,events:Vec<RouteEvent>}
-#[derive(Clone)]struct Shared{config:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLock<Metrics>>,active:Arc<AtomicUsize>,request_times:Arc<Mutex<VecDeque<Instant>>>,circuit:Arc<Mutex<HashMap<String,(u32,Instant)>>>,clients:Arc<Mutex<HashMap<String,(String,Client)>>>}
+#[derive(Clone)]struct Shared{config:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLock<Metrics>>,active:Arc<AtomicUsize>,request_times:Arc<Mutex<VecDeque<Instant>>>,circuit:Arc<Mutex<HashMap<String,(u32,Instant)>>>,clients:Arc<Mutex<HashMap<String,(String,Client)>>>,port:u16}
 fn api_response(status:StatusCode,value:Value)->Response{(status,Json(value)).into_response()}
 fn with_route_headers(mut builder:axum::http::response::Builder,p:&Provider,model:&str,strategy:&str,latency:u64)->axum::http::response::Builder{let provider=url::form_urlencoded::byte_serialize(p.name.as_bytes()).collect::<String>();let model=url::form_urlencoded::byte_serialize(model.as_bytes()).collect::<String>();let route=format!("{provider}/{model}");for(name,value)in[("x-routed-via",route),("x-routing-strategy",strategy.to_owned()),("x-upstream-latency-ms",latency.to_string())]{if let Ok(value)=HeaderValue::from_str(&value){builder=builder.header(name,value);}}builder}
 fn authorized(headers:&HeaderMap,expected:&str)->bool{if expected.is_empty(){return true;}let got=headers.get(header::AUTHORIZATION).and_then(|x|x.to_str().ok()).and_then(|s|s.strip_prefix("Bearer ")).unwrap_or("");if got.len()!=expected.len(){return false;}got.as_bytes().iter().zip(expected.as_bytes()).fold(0u8,|d,(a,b)|d|(a^b))==0}
 fn compact_json_tool_results(payload:&mut Value){if let Some(messages)=payload.get_mut("messages").and_then(Value::as_array_mut){for message in messages{let role=message.get("role").and_then(Value::as_str).unwrap_or("");if role!="tool"&&role!="function"{continue;}if let Some(content)=message.get_mut("content").and_then(|value|value.as_str().map(str::to_owned)){if let Ok(value)=serde_json::from_str::<Value>(&content){let compact=value.to_string();if compact.len()<content.len(){message["content"]=Value::String(compact);}}}}}}
-async fn health(State(s):State<Shared>)->Json<Value>{let c=s.config.read().await;let m=s.metrics.read().await;Json(json!({"status":"ok","port":c.listen_port,"providers":c.providers.iter().filter(|p|p.enabled).count(),"requests":m.requests,"successes":m.successful}))}
+async fn health(State(s):State<Shared>)->Json<Value>{let c=s.config.read().await;let m=s.metrics.read().await;Json(json!({"status":"ok","port":s.port,"providers":c.providers.iter().filter(|p|p.enabled).count(),"requests":m.requests,"successes":m.successful}))}
 async fn model_list(State(s):State<Shared>,headers:HeaderMap)->Response{let c=s.config.read().await;if !authorized(&headers,&c.local_api_key){return api_response(StatusCode::UNAUTHORIZED,json!({"error":{"message":"Invalid local API key"}}));}let mut ids=std::collections::BTreeSet::new();for p in c.providers.iter().filter(|p|p.enabled){for m in &p.models{ids.insert(m.clone());}}for name in c.model_aliases.keys(){ids.insert(name.clone());}ids.insert("auto".into());if !c.allowed_models.is_empty(){ids.retain(|m|c.allowed_models.contains(m));}let data:Vec<Value>=ids.into_iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"llmrouter"})).collect();(StatusCode::OK,Json(json!({"object":"list","data":data}))).into_response()}
 fn ev(requested:&str,p:&str,m:&str,status:&str,latency:u64,input:u64,output:u64,attempt:u32,detail:&str)->RouteEvent{RouteEvent{at:Utc::now(),requested_model:requested.into(),provider:p.into(),model:m.into(),status:status.into(),latency_ms:latency,tokens:input+output,input_tokens:input,output_tokens:output,cost_usd:0.0,attempt,new_request:false,success:false,fallback:false,detail:detail.into()}}
-async fn record(s:&Shared,mut e:RouteEvent,success:bool,fallback:bool,new_request:bool){e.success=success;e.fallback=fallback;e.new_request=new_request;if success{let cfg=s.config.read().await;if cfg.cost_enabled{if let Some(p)=cfg.providers.iter().find(|p|p.name==e.provider){let info=p.model_info.get(&e.model);let input=info.and_then(|i|i.input_price_per_million).unwrap_or(p.input_price_per_million);let output=info.and_then(|i|i.output_price_per_million).unwrap_or(p.output_price_per_million);e.cost_usd=e.input_tokens as f64*input/1_000_000.0+e.output_tokens as f64*output/1_000_000.0;}}}{let mut cb=s.circuit.lock().unwrap_or_else(|x|x.into_inner());if success{cb.remove(&e.provider);}else if e.status.contains("连接失败")||e.status.contains("上游失败")||e.status.contains("读取响应失败"){let v=cb.entry(e.provider.clone()).or_insert((0,Instant::now()));v.0+=1;if v.0>=3{v.1=Instant::now();}}}let path=s.config.read().await.log_file.clone();if let Ok(mut f)=tokio::fs::OpenOptions::new().create(true).append(true).open(path).await{if let Ok(mut line)=serde_json::to_vec(&e){line.push(b'\n');let _=tokio::io::AsyncWriteExt::write_all(&mut f,&line).await;}}let mut m=s.metrics.write().await;if new_request{m.requests+=1;}if success{m.successful+=1;m.input_tokens+=e.input_tokens;m.output_tokens+=e.output_tokens;m.cost_usd+=e.cost_usd;if is_current_month(&e.at){let used=m.monthly_tokens_by_provider.entry(e.provider.clone()).or_default();*used=used.saturating_add(e.tokens);}}else{m.failed_attempts+=1;}if fallback{m.fallbacks+=1;}m.events.insert(0,e);m.events.truncate(5000);}
+fn provider_cooling(circuit:&Arc<Mutex<HashMap<String,(u32,Instant)>>>,name:&str)->bool{let guard=circuit.lock().unwrap_or_else(|x|x.into_inner());guard.get(name).map(|(count,since)|*count>=3&&since.elapsed()<Duration::from_secs(30)).unwrap_or(false)}
+fn trips_circuit(status:&str)->bool{status.starts_with("连接失败")||status.starts_with("上游失败")||status.starts_with("上游拒绝")||status.starts_with("读取响应失败")}
+async fn record(s:&Shared,mut e:RouteEvent,success:bool,fallback:bool,new_request:bool){e.success=success;e.fallback=fallback;e.new_request=new_request;if success{let cfg=s.config.read().await;if cfg.cost_enabled{if let Some(p)=cfg.providers.iter().find(|p|p.name==e.provider){let info=p.model_info.get(&e.model);let input=info.and_then(|i|i.input_price_per_million).unwrap_or(p.input_price_per_million);let output=info.and_then(|i|i.output_price_per_million).unwrap_or(p.output_price_per_million);e.cost_usd=e.input_tokens as f64*input/1_000_000.0+e.output_tokens as f64*output/1_000_000.0;}}}{let mut cb=s.circuit.lock().unwrap_or_else(|x|x.into_inner());if success{cb.remove(&e.provider);}else if trips_circuit(&e.status){let v=cb.entry(e.provider.clone()).or_insert((0,Instant::now()));v.0+=1;if v.0>=3{v.1=Instant::now();}}}let path=s.config.read().await.log_file.clone();if let Ok(mut f)=tokio::fs::OpenOptions::new().create(true).append(true).open(path).await{if let Ok(mut line)=serde_json::to_vec(&e){line.push(b'\n');let _=tokio::io::AsyncWriteExt::write_all(&mut f,&line).await;}}let mut m=s.metrics.write().await;if new_request{m.requests+=1;}if success{m.successful+=1;m.input_tokens+=e.input_tokens;m.output_tokens+=e.output_tokens;m.cost_usd+=e.cost_usd;if is_current_month(&e.at){let used=m.monthly_tokens_by_provider.entry(e.provider.clone()).or_default();*used=used.saturating_add(e.tokens);}}else{m.failed_attempts+=1;}if fallback{m.fallbacks+=1;}m.events.insert(0,e);m.events.truncate(5000);}
 fn endpoint(base:&str,path:&str)->String{format!("{}{}",base.trim_end_matches('/'),if path.starts_with('/') {path.to_owned()}else{format!("/{path}")})}
-fn build_client(p:&Provider)->Client{let mut b=Client::builder().tcp_nodelay(true).pool_idle_timeout(Duration::from_secs(90)).pool_max_idle_per_host(16);if !p.proxy_url.trim().is_empty(){if let Ok(proxy)=reqwest::Proxy::all(&p.proxy_url){b=b.proxy(proxy);}}b.build().unwrap_or_else(|_|Client::new())}
+fn build_client(p:&Provider)->Client{let mut b=Client::builder().tcp_nodelay(true).connect_timeout(Duration::from_secs(15)).pool_idle_timeout(Duration::from_secs(90)).pool_max_idle_per_host(16);if !p.proxy_url.trim().is_empty(){if let Ok(proxy)=reqwest::Proxy::all(&p.proxy_url){b=b.proxy(proxy);}}b.build().unwrap_or_else(|_|Client::new())}
 fn client_for(s:&Shared,p:&Provider)->Client{let mut clients=s.clients.lock().unwrap_or_else(|e|e.into_inner());if let Some((proxy,client))=clients.get(&p.id){if proxy==&p.proxy_url{return client.clone();}}let client=build_client(p);clients.insert(p.id.clone(),(p.proxy_url.clone(),client.clone()));client}
 fn retry_after_secs(headers:&HeaderMap)->Option<u64>{let value=headers.get(header::RETRY_AFTER)?.to_str().ok()?;if let Ok(seconds)=value.parse::<u64>(){return Some(seconds);}let timestamp=DateTime::parse_from_rfc2822(value).ok()?.timestamp();Some(timestamp.saturating_sub(Utc::now().timestamp()).max(0)as u64)}
-fn model_list_url(p:&Provider)->String{match p.protocol.as_str(){"Anthropic"=>endpoint(&p.base_url,"/v1/models"),"Gemini"=>{let mut u=endpoint(&p.base_url,"/models");if !p.api_key.is_empty(){u.push_str("?key=");u.push_str(&url::form_urlencoded::byte_serialize(p.api_key.as_bytes()).collect::<String>());}u},_=>endpoint(&p.base_url,"/models")}}
+fn model_list_url(p:&Provider)->String{match p.protocol.as_str(){"Anthropic"=>endpoint(&p.base_url,"/v1/models"),"Gemini"=>endpoint(&p.base_url,"/models"),_=>endpoint(&p.base_url,"/models")}}
 fn model_key(p:&Provider,model:&str)->String{format!("{}::{}",p.id,model)}
 fn model_tier(p:&Provider,model:&str)->u8{if p.fallback_tier=="free"||p.model_info.get(model).map(|i|i.free).unwrap_or(false){2}else if p.fallback_tier=="budget"{1}else{0}}
 fn tier_label(tier:u8)->&'static str{match tier{1=>"经济层",2=>"免费兜底",_=>"首选层"}}
@@ -59,75 +61,194 @@ fn first_number(v:&Value,paths:&[&str])->Option<f64>{paths.iter().find_map(|path
 fn parse_model_catalog(v:&Value)->Vec<(String,ModelInfo)>{let items=v.get("data").or_else(||v.get("models")).and_then(Value::as_array);let mut out=Vec::new();if let Some(items)=items{for item in items{let raw=item.get("id").or_else(||item.get("name")).or_else(||item.get("model")).and_then(Value::as_str).unwrap_or("");if raw.is_empty(){continue;}let id=raw.strip_prefix("models/").unwrap_or(raw).to_owned();let context=first_number(item,&["/context_length","/context_window","/max_context_length","/top_provider/context_length"]).map(|n|n.max(0.0)as u64);let input_m=first_number(item,&["/input_price_per_million","/pricing/input_per_million","/pricing/input"]).or_else(||item.pointer("/pricing/prompt").and_then(number).map(|n|n*1_000_000.0));let output_m=first_number(item,&["/output_price_per_million","/pricing/output_per_million","/pricing/output"]).or_else(||item.pointer("/pricing/completion").and_then(number).map(|n|n*1_000_000.0));let mut caps=Vec::new();let descr=format!("{} {} {}",id,item.get("name").and_then(Value::as_str).unwrap_or(""),item.pointer("/architecture/modality").or_else(||item.pointer("/architecture/input_modalities")).map(Value::to_string).unwrap_or_default()).to_lowercase();let params=item.get("supported_parameters").and_then(Value::as_array).map(|a|a.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();if descr.contains("image")||descr.contains("vision")||params.iter().any(|x|*x=="image"||*x=="vision"){caps.push("视觉".into());}if descr.contains("audio")||descr.contains("speech")||descr.contains("tts"){caps.push("音频".into());}if descr.contains("embed")||descr.contains("embedding"){caps.push("向量".into());}if descr.contains("reason")||id.contains("o1")||id.contains("o3")||id.contains("r1"){caps.push("推理".into());}if descr.contains("code")||id.contains("coder"){caps.push("代码".into());}if params.iter().any(|x|*x=="tools"||*x=="tool_choice")||item.get("supports_tools").and_then(Value::as_bool)==Some(true){caps.push("工具调用".into());}if caps.is_empty(){caps.push("文本".into());}let remaining=first_number(item,&["/remaining_quota","/quota_remaining","/remaining_tokens","/limits/remaining_quota"]);let tagged_free=id.ends_with(":free")||item.get("free").and_then(Value::as_bool)==Some(true);let priced_free=matches!((input_m,output_m),(Some(i),Some(o)) if i==0.0&&o==0.0);let info=ModelInfo{context_length:context,input_price_per_million:input_m,output_price_per_million:output_m,capabilities:caps,remaining_quota:remaining,free:tagged_free||priced_free};out.push((id,info));}}out.sort_by(|a,b|a.0.cmp(&b.0));out.dedup_by(|a,b|a.0==b.0);out}
 fn model_order_keys(c:&Config)->Vec<String>{let mut valid=Vec::new();for p in &c.providers{for m in &p.models{valid.push(model_key(p,m));}}let mut out=Vec::new();for k in &c.model_pool_order{if valid.contains(k)&&!out.contains(k){out.push(k.clone());}}for k in valid{if !out.contains(&k){out.push(k);}}out}
 fn model_stats(p:&Provider,model:&str,metrics:&Metrics)->Option<(f64,f64,usize)>{let samples:Vec<&RouteEvent>=metrics.events.iter().filter(|e|e.provider==p.name&&e.model==model).take(30).collect();if samples.is_empty(){return None;}let successes=samples.iter().filter(|e|e.success).count();let latency=samples.iter().map(|e|e.latency_ms as f64).sum::<f64>()/samples.len()as f64;Some((successes as f64/samples.len()as f64,latency,samples.len()))}
-fn model_health(p:&Provider,model:&str,metrics:&Metrics)->Option<(f64,usize)>{model_stats(p,model,metrics).map(|(health,_,n)|(health,n))}
 fn model_score(p:&Provider,model:&str,metrics:&Metrics,strategy:&str)->f64{let info=p.model_info.get(model);let(health,latency)=model_stats(p,model,metrics).map(|(h,l,_)|(h,l)).unwrap_or((0.75,2500.0));let speed=(1.0-((latency-300.0)/9700.0).clamp(0.0,1.0)).clamp(0.0,1.0);let input=info.and_then(|i|i.input_price_per_million).or_else(||if p.input_price_per_million>0.0{Some(p.input_price_per_million)}else{None});let output=info.and_then(|i|i.output_price_per_million).or_else(||if p.output_price_per_million>0.0{Some(p.output_price_per_million)}else{None});let price=if input.is_some()||output.is_some(){(1.0/(1.0+(input.unwrap_or(0.0)+output.unwrap_or(0.0))/5.0)).clamp(0.0,1.0)}else{0.5};let context=info.and_then(|i|i.context_length).map(|n|(n as f64/200_000.0).clamp(0.0,1.0)).unwrap_or(0.25);let capability=info.map(|i|(i.capabilities.len()as f64/5.0).clamp(0.2,1.0)).unwrap_or(0.2);let weights=match strategy{"fastest"=>(0.20,0.55,0.10,0.05,0.10),"reliable"=>(0.65,0.15,0.10,0.05,0.05),"cheapest"=>(0.20,0.10,0.55,0.10,0.05),"smartest"=>(0.20,0.10,0.05,0.25,0.40),_=>(0.40,0.20,0.20,0.10,0.10)};health*weights.0+speed*weights.1+price*weights.2+context*weights.3+capability*weights.4}
 fn strategy_label(strategy:&str)->&'static str{match strategy{"manual"=>"手动顺序","fastest"=>"最快优先","reliable"=>"可靠优先","cheapest"=>"最低成本","smartest"=>"能力优先",_=>"综合均衡"}}
 fn model_price_text(p:&Provider,info:&ModelInfo)->String{if info.free{return "免费".into();}let input=info.input_price_per_million.or_else(||if p.input_price_per_million>0.0{Some(p.input_price_per_million)}else{None});let output=info.output_price_per_million.or_else(||if p.output_price_per_million>0.0{Some(p.output_price_per_million)}else{None});match(input,output){(Some(i),Some(o))=>format!("${i:.4} / ${o:.4}"),(Some(i),None)=>format!("${i:.4} / 未知"),(None,Some(o))=>format!("未知 / ${o:.4}"),_=>"未知".into()}}
 fn add_provider_headers(p:&Provider,mut r:reqwest::RequestBuilder)->reqwest::RequestBuilder{if !p.api_key.is_empty(){let h=header::HeaderName::from_bytes(p.auth_header.as_bytes()).unwrap_or(header::AUTHORIZATION);let s=if p.auth_prefix.is_empty(){p.api_key.clone()}else{format!("{} {}",p.auth_prefix,p.api_key)};if let Ok(v)=HeaderValue::from_str(&s){r=r.header(h,v);}}if let Ok(Value::Object(map))=serde_json::from_str::<Value>(&p.headers_json){for(k,v)in map{if let(Some(s),Ok(h))=(v.as_str(),header::HeaderName::from_bytes(k.as_bytes())){if let Ok(v)=HeaderValue::from_str(s){r=r.header(h,v);}}}}r}
 fn take_slot(active:&AtomicUsize,limit:usize)->bool{loop{let n=active.load(Ordering::Relaxed);if n>=limit.max(1){return false;}if active.compare_exchange_weak(n,n+1,Ordering::AcqRel,Ordering::Relaxed).is_ok(){return true;}}}struct Slot(Arc<AtomicUsize>);impl Drop for Slot{fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}}
 
-fn protocol_url(p:&Provider,model:&str,streaming:bool)->String{match p.protocol.as_str(){"Anthropic"=>endpoint(&p.base_url,if p.chat_path=="/chat/completions"||p.chat_path.is_empty(){"/v1/messages"}else{p.chat_path.as_str()}),"Gemini"=>{let action=if streaming{"streamGenerateContent?alt=sse"}else{"generateContent"};let model_path=model.replace(':',"%3A").replace('/',"%2F");let mut url=endpoint(&p.base_url,&format!("/models/{model_path}:{action}"));if !p.api_key.is_empty(){url.push_str(if url.contains('?'){"&key="}else{"?key="});url.push_str(&url::form_urlencoded::byte_serialize(p.api_key.as_bytes()).collect::<String>());}url},_=>endpoint(&p.base_url,&p.chat_path)}}
+fn protocol_url(p:&Provider,model:&str,streaming:bool)->String{match p.protocol.as_str(){"Anthropic"=>endpoint(&p.base_url,if p.chat_path=="/chat/completions"||p.chat_path.is_empty(){"/v1/messages"}else{p.chat_path.as_str()}),"Gemini"=>{let action=if streaming{"streamGenerateContent?alt=sse"}else{"generateContent"};let model_path=model.replace(':',"%3A").replace('/',"%2F");endpoint(&p.base_url,&format!("/models/{model_path}:{action}"))},_=>endpoint(&p.base_url,&p.chat_path)}}
+fn content_text(content:&Value)->String{match content{Value::String(text)=>text.clone(),Value::Array(parts)=>parts.iter().filter_map(|part|part.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(""),Value::Null=>String::new(),other=>other.to_string()}}
+fn push_anthropic_message(messages:&mut Vec<Value>,role:&str,blocks:Vec<Value>){if blocks.is_empty(){return;}if let Some(last)=messages.last_mut(){if last.get("role").and_then(Value::as_str)==Some(role){if let Some(existing)=last.get_mut("content").and_then(Value::as_array_mut){existing.extend(blocks);return;}}}messages.push(json!({"role":role,"content":blocks}));}
+fn push_gemini_content(contents:&mut Vec<Value>,role:&str,parts:Vec<Value>){if parts.is_empty(){return;}if let Some(last)=contents.last_mut(){if last.get("role").and_then(Value::as_str)==Some(role){if let Some(existing)=last.get_mut("parts").and_then(Value::as_array_mut){existing.extend(parts);return;}}}contents.push(json!({"role":role,"parts":parts}));}
+fn tool_response_value(content:&Value)->Value{match content{Value::Object(_)=>content.clone(),Value::String(text)=>serde_json::from_str::<Value>(text).ok().filter(Value::is_object).unwrap_or_else(||json!({"result":text})),Value::Null=>json!({"result":null}),other=>json!({"result":other})}}
+fn openai_finish_reason(raw:&str)->String{match raw.to_ascii_lowercase().as_str(){"stop"|"end_turn"|"stop_sequence"|"completed"=>"stop".into(),"length"|"max_tokens"=>"length".into(),"tool_calls"|"tool_use"|"function_call"=>"tool_calls".into(),"content_filter"|"refusal"|"safety"|"recitation"|"blocklist"|"prohibited_content"|"spii"=>"content_filter".into(),other=>other.to_owned()}}
 fn protocol_payload(p:&Provider,model:&str,input:&Value)->Value{
  match p.protocol.as_str(){
   "Anthropic"=>{
    let mut system=Vec::new();let mut messages=Vec::new();
-   if let Some(arr)=input.get("messages").and_then(Value::as_array){for msg in arr{let role=msg.get("role").and_then(Value::as_str).unwrap_or("user");let content=msg.get("content").cloned().unwrap_or(Value::Null);if role=="system"{if let Some(t)=content.as_str(){system.push(t.to_owned());}}else if role=="tool"{messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":msg.get("tool_call_id"),"content":content}]}));}else{let mut blocks=Vec::new();if let Some(t)=content.as_str(){if !t.is_empty(){blocks.push(json!({"type":"text","text":t}));}}else if !content.is_null(){blocks.push(json!({"type":"text","text":content.to_string()}));}if let Some(calls)=msg.get("tool_calls").and_then(Value::as_array){for call in calls{let args=call.pointer("/function/arguments").and_then(Value::as_str).and_then(|s|serde_json::from_str::<Value>(s).ok()).unwrap_or(json!({}));blocks.push(json!({"type":"tool_use","id":call.get("id"),"name":call.pointer("/function/name"),"input":args}));}}messages.push(json!({"role":if role=="assistant"{"assistant"}else{"user"},"content":blocks}));}}}
-   let mut out=json!({"model":model,"max_tokens":input.get("max_tokens").and_then(Value::as_u64).unwrap_or(1024),"messages":messages,"stream":input.get("stream").and_then(Value::as_bool).unwrap_or(false)});
+   if let Some(arr)=input.get("messages").and_then(Value::as_array){
+    for msg in arr{
+     let role=msg.get("role").and_then(Value::as_str).unwrap_or("user");
+     let content=msg.get("content").cloned().unwrap_or(Value::Null);
+     if role=="system"||role=="developer"{let text=content_text(&content);if !text.is_empty(){system.push(text);}continue;}
+     if role=="tool"||role=="function"{
+      push_anthropic_message(&mut messages,"user",vec![json!({"type":"tool_result","tool_use_id":msg.get("tool_call_id").cloned().unwrap_or(Value::Null),"content":content_text(&content)})]);
+      continue;
+     }
+     let mut blocks=Vec::new();
+     match &content{
+      Value::String(text)=>{if !text.is_empty(){blocks.push(json!({"type":"text","text":text}));}},
+      Value::Array(parts)=>{for part in parts{if let Some(text)=part.get("text").and_then(Value::as_str){if !text.is_empty(){blocks.push(json!({"type":"text","text":text}));}}}},
+      Value::Null=>{},
+      other=>blocks.push(json!({"type":"text","text":other.to_string()})),
+     }
+     if let Some(calls)=msg.get("tool_calls").and_then(Value::as_array){for call in calls{let args=call.pointer("/function/arguments").and_then(Value::as_str).and_then(|s|serde_json::from_str::<Value>(s).ok()).unwrap_or(json!({}));blocks.push(json!({"type":"tool_use","id":call.get("id"),"name":call.pointer("/function/name"),"input":args}));}}
+     push_anthropic_message(&mut messages,if role=="assistant"{"assistant"}else{"user"},blocks);
+    }
+   }
+   let max_tokens=input.get("max_tokens").or_else(||input.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(1024);let mut out=json!({"model":model,"max_tokens":max_tokens,"messages":messages,"stream":input.get("stream").and_then(Value::as_bool).unwrap_or(false)});
    if !system.is_empty(){out["system"]=json!(system.join("\n\n"));}
-   for key in ["temperature","top_p","stop_sequences"]{if let Some(v)=input.get(key){out[key]=v.clone();}}
-   if let Some(tools)=input.get("tools").and_then(Value::as_array){let mapped:Vec<Value>=tools.iter().filter_map(|t|{let f=t.get("function")?;Some(json!({"name":f.get("name")?,"description":f.get("description").cloned().unwrap_or(Value::Null),"input_schema":f.get("parameters").cloned().unwrap_or(json!({"type":"object","properties":{}}))}))}).collect();if !mapped.is_empty(){out["tools"]=json!(mapped);}}
-   if let Some(choice)=input.get("tool_choice"){let mapped=match choice{Value::String(s) if s=="auto"=>json!({"type":"auto"}),Value::String(s) if s=="none"=>Value::Null,Value::String(s) if s=="required"=>json!({"type":"any"}),Value::Object(_)=>choice.get("function").and_then(|f|f.get("name")).map(|n|json!({"type":"tool","name":n})).unwrap_or(json!({"type":"auto"})),_=>json!({"type":"auto"})};if !mapped.is_null(){out["tool_choice"]=mapped;}}
+   for key in ["temperature","top_p"]{if let Some(v)=input.get(key){out[key]=v.clone();}}
+   if let Some(stop)=input.get("stop_sequences").or_else(||input.get("stop")){let sequences=if let Some(items)=stop.as_array(){items.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()}else{stop.as_str().map(|s|vec![s.to_owned()]).unwrap_or_default()};if !sequences.is_empty(){out["stop_sequences"]=json!(sequences);}}
+   let tools_disabled=input.get("tool_choice").and_then(Value::as_str)==Some("none");
+   if !tools_disabled{if let Some(tools)=input.get("tools").and_then(Value::as_array){let mapped:Vec<Value>=tools.iter().filter_map(|t|{let f=t.get("function")?;Some(json!({"name":f.get("name")?,"description":f.get("description").cloned().unwrap_or(Value::Null),"input_schema":f.get("parameters").cloned().unwrap_or(json!({"type":"object","properties":{}}))}))}).collect();if !mapped.is_empty(){out["tools"]=json!(mapped);}}}
+   if !tools_disabled{if let Some(choice)=input.get("tool_choice"){let mapped=match choice{Value::String(s) if s=="auto"=>json!({"type":"auto"}),Value::String(s) if s=="required"=>json!({"type":"any"}),Value::Object(_)=>choice.get("function").and_then(|f|f.get("name")).map(|n|json!({"type":"tool","name":n})).unwrap_or(json!({"type":"auto"})),_=>json!({"type":"auto"})};if !mapped.is_null(){out["tool_choice"]=mapped;}}}
    out
   },
   "Gemini"=>{
-   let mut contents=Vec::new();let mut system=Vec::new();if let Some(arr)=input.get("messages").and_then(Value::as_array){for msg in arr{let role=msg.get("role").and_then(Value::as_str).unwrap_or("user");let tool_name=msg.get("name").cloned().or_else(||{let id=msg.get("tool_call_id")?;arr.iter().flat_map(|m|m.get("tool_calls").and_then(Value::as_array).into_iter().flatten()).find(|call|call.get("id")==Some(id)).and_then(|call|call.pointer("/function/name")).cloned()}).unwrap_or(json!("tool"));let text=match msg.get("content"){Some(Value::String(t))=>t.clone(),Some(v)if !v.is_null()=>v.to_string(),_=>String::new()};if role=="system"{system.push(text);}else{let mut parts=Vec::new();if !text.is_empty(){parts.push(json!({"text":text}));}if role=="tool"{parts.push(json!({"functionResponse":{"name":tool_name,"response":{"result":msg.get("content")}}}));}if let Some(calls)=msg.get("tool_calls").and_then(Value::as_array){for call in calls{let args=call.pointer("/function/arguments").and_then(Value::as_str).and_then(|s|serde_json::from_str::<Value>(s).ok()).unwrap_or(json!({}));parts.push(json!({"functionCall":{"name":call.pointer("/function/name"),"args":args}}));}}contents.push(json!({"role":if role=="assistant"{"model"}else{"user"},"parts":parts}));}}}
+   let mut contents=Vec::new();let mut system=Vec::new();
+   if let Some(arr)=input.get("messages").and_then(Value::as_array){
+    for msg in arr{
+     let role=msg.get("role").and_then(Value::as_str).unwrap_or("user");
+     let content=msg.get("content").cloned().unwrap_or(Value::Null);
+     let text=content_text(&content);
+     if role=="system"||role=="developer"{if !text.is_empty(){system.push(text);}continue;}
+     if role=="tool"||role=="function"{
+      let tool_name=msg.get("name").cloned().or_else(||{let id=msg.get("tool_call_id")?;arr.iter().flat_map(|m|m.get("tool_calls").and_then(Value::as_array).into_iter().flatten()).find(|call|call.get("id")==Some(id)).and_then(|call|call.pointer("/function/name")).cloned()}).unwrap_or(json!("tool"));
+      push_gemini_content(&mut contents,"user",vec![json!({"functionResponse":{"name":tool_name,"response":tool_response_value(&content)}})]);
+      continue;
+     }
+     let mut parts=Vec::new();
+     if !text.is_empty(){parts.push(json!({"text":text}));}
+     if let Some(calls)=msg.get("tool_calls").and_then(Value::as_array){for call in calls{let args=call.pointer("/function/arguments").and_then(Value::as_str).and_then(|s|serde_json::from_str::<Value>(s).ok()).unwrap_or(json!({}));parts.push(json!({"functionCall":{"name":call.pointer("/function/name"),"args":args}}));}}
+     push_gemini_content(&mut contents,if role=="assistant"{"model"}else{"user"},parts);
+    }
+   }
    let mut out=json!({"contents":contents});if !system.is_empty(){out["systemInstruction"]=json!({"parts":[{"text":system.join("\n\n")} ]});}
-   let mut generation=json!({});for(src,dst)in[("temperature","temperature"),("top_p","topP"),("max_tokens","maxOutputTokens")]{if let Some(v)=input.get(src){generation[dst]=v.clone();}}if let Some(stop)=input.get("stop"){generation["stopSequences"]=if stop.is_array(){stop.clone()}else{json!([stop])};}if generation.as_object().map(|m|!m.is_empty()).unwrap_or(false){out["generationConfig"]=generation;}
-   if let Some(tools)=input.get("tools").and_then(Value::as_array){let declarations:Vec<Value>=tools.iter().filter_map(|t|t.get("function")).map(|f|json!({"name":f.get("name"),"description":f.get("description"),"parameters":f.get("parameters")})).collect();if !declarations.is_empty(){out["tools"]=json!([{"functionDeclarations":declarations}]);}}
+   let mut generation=json!({});for(src,dst)in[("temperature","temperature"),("top_p","topP")]{if let Some(v)=input.get(src){generation[dst]=v.clone();}}if let Some(v)=input.get("max_tokens").or_else(||input.get("max_completion_tokens")){generation["maxOutputTokens"]=v.clone();}if let Some(stop)=input.get("stop"){generation["stopSequences"]=if stop.is_array(){stop.clone()}else{json!([stop])};}if generation.as_object().map(|m|!m.is_empty()).unwrap_or(false){out["generationConfig"]=generation;}
+   if let Some(tools)=input.get("tools").and_then(Value::as_array){let declarations:Vec<Value>=tools.iter().filter_map(|t|{let f=t.get("function")?;let name=f.get("name")?;let mut entry=json!({"name":name,"parameters":f.get("parameters").cloned().unwrap_or(json!({"type":"object","properties":{}}))});if let Some(description)=f.get("description"){entry["description"]=description.clone();}Some(entry)}).collect();if !declarations.is_empty(){out["tools"]=json!([{"functionDeclarations":declarations}]);}}
    out
   },
   _=>{let mut out=input.clone();out["model"]=json!(model);out}
  }
 }
-fn protocol_headers(p:&Provider,mut req:reqwest::RequestBuilder)->reqwest::RequestBuilder{if p.protocol=="Anthropic"{if !p.api_key.is_empty(){if let Ok(v)=HeaderValue::from_str(&p.api_key){req=req.header("x-api-key",v);}}req=req.header("anthropic-version","2023-06-01");req=add_provider_headers(&Provider{api_key:String::new(),..p.clone()},req);}else if p.protocol!="Gemini"{req=add_provider_headers(p,req);}else{req=add_provider_headers(&Provider{api_key:String::new(),..p.clone()},req);}req}
+fn protocol_headers(p:&Provider,mut req:reqwest::RequestBuilder)->reqwest::RequestBuilder{if p.protocol=="Anthropic"{if !p.api_key.is_empty(){if let Ok(v)=HeaderValue::from_str(&p.api_key){req=req.header("x-api-key",v);}}req=req.header("anthropic-version","2023-06-01");req=add_provider_headers(&Provider{api_key:String::new(),..p.clone()},req);}else if p.protocol!="Gemini"{req=add_provider_headers(p,req);}else{if !p.api_key.is_empty(){if let Ok(v)=HeaderValue::from_str(&p.api_key){req=req.header("x-goog-api-key",v);}}req=add_provider_headers(&Provider{api_key:String::new(),..p.clone()},req);}req}
 fn normalize_response(protocol:&str,model:&str,raw:&[u8])->Vec<u8>{
  let v:Value=match serde_json::from_slice(raw){Ok(v)=>v,Err(_)=>return raw.to_vec()};
  let out=match protocol{
-  "Anthropic"=>{let blocks=v.get("content").and_then(Value::as_array).cloned().unwrap_or_default();let text=blocks.iter().filter_map(|x|x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("");let tool_calls:Vec<Value>=blocks.iter().filter(|x|x.get("type").and_then(Value::as_str)==Some("tool_use")).enumerate().map(|(i,x)|json!({"index":i,"id":x.get("id"),"type":"function","function":{"name":x.get("name"),"arguments":x.get("input").map(Value::to_string).unwrap_or_else(||"{}".into())}})).collect();let has_tools=!tool_calls.is_empty();let stop=v.get("stop_reason").and_then(Value::as_str).unwrap_or("stop");let finish=if has_tools{"tool_calls"}else if stop=="end_turn"||stop=="stop_sequence"{"stop"}else if stop=="max_tokens"{"length"}else{stop};let mut message=json!({"role":"assistant","content":if text.is_empty(){Value::Null}else{json!(text)}});if !tool_calls.is_empty(){message["tool_calls"]=json!(tool_calls);}json!({"id":v.get("id").cloned().unwrap_or(json!("chatcmpl-router")),"object":"chat.completion","created":Utc::now().timestamp(),"model":v.get("model").cloned().unwrap_or(json!(model)),"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":{"prompt_tokens":v.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0),"completion_tokens":v.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0)}})},
-  "Gemini"=>{let c=v.pointer("/candidates/0");let parts=c.and_then(|x|x.pointer("/content/parts")).and_then(Value::as_array).cloned().unwrap_or_default();let text=parts.iter().filter_map(|x|x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("");let tool_calls:Vec<Value>=parts.iter().filter_map(|x|x.get("functionCall")).enumerate().map(|(i,x)|json!({"index":i,"id":format!("call_{}",i),"type":"function","function":{"name":x.get("name"),"arguments":x.get("args").map(Value::to_string).unwrap_or_else(||"{}".into())}})).collect();let has_tools=!tool_calls.is_empty();let mut message=json!({"role":"assistant","content":if text.is_empty(){Value::Null}else{json!(text)}});if !tool_calls.is_empty(){message["tool_calls"]=json!(tool_calls);}let usage=v.get("usageMetadata");let reason=c.and_then(|x|x.get("finishReason")).and_then(Value::as_str).unwrap_or("stop").to_lowercase();json!({"id":format!("chatcmpl-{}",uuid::Uuid::new_v4()),"object":"chat.completion","created":Utc::now().timestamp(),"model":model,"choices":[{"index":0,"message":message,"finish_reason":if has_tools{"tool_calls"}else{reason.as_str()}}],"usage":{"prompt_tokens":usage.and_then(|u|u.get("promptTokenCount")).and_then(Value::as_u64).unwrap_or(0),"completion_tokens":usage.and_then(|u|u.get("candidatesTokenCount")).and_then(Value::as_u64).unwrap_or(0)}})},
+  "Anthropic"=>{
+   let blocks=v.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+   let text=blocks.iter().filter_map(|x|x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("");
+   let tool_calls:Vec<Value>=blocks.iter().filter(|x|x.get("type").and_then(Value::as_str)==Some("tool_use")).enumerate().map(|(i,x)|json!({"index":i,"id":x.get("id"),"type":"function","function":{"name":x.get("name"),"arguments":x.get("input").map(Value::to_string).unwrap_or_else(||"{}".into())}})).collect();
+   let has_tools=!tool_calls.is_empty();
+   let finish=if has_tools{"tool_calls".to_owned()}else{openai_finish_reason(v.get("stop_reason").and_then(Value::as_str).unwrap_or("stop"))};
+   let input=v.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0).saturating_add(v.pointer("/usage/cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0)).saturating_add(v.pointer("/usage/cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0));
+   let output=v.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
+   let mut message=json!({"role":"assistant","content":if text.is_empty(){Value::Null}else{json!(text)}});
+   if !tool_calls.is_empty(){message["tool_calls"]=json!(tool_calls);}
+   json!({"id":v.get("id").cloned().unwrap_or(json!("chatcmpl-router")),"object":"chat.completion","created":Utc::now().timestamp(),"model":v.get("model").cloned().unwrap_or(json!(model)),"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":{"prompt_tokens":input,"completion_tokens":output,"total_tokens":input.saturating_add(output)}})
+  },
+  "Gemini"=>{
+   let c=v.pointer("/candidates/0");
+   let parts=c.and_then(|x|x.pointer("/content/parts")).and_then(Value::as_array).cloned().unwrap_or_default();
+   let text=parts.iter().filter_map(|x|x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("");
+   let tool_calls:Vec<Value>=parts.iter().filter_map(|x|x.get("functionCall")).enumerate().map(|(i,x)|json!({"index":i,"id":format!("call_{i}"),"type":"function","function":{"name":x.get("name"),"arguments":x.get("args").map(Value::to_string).unwrap_or_else(||"{}".into())}})).collect();
+   let has_tools=!tool_calls.is_empty();
+   let mut message=json!({"role":"assistant","content":if text.is_empty(){Value::Null}else{json!(text)}});
+   if !tool_calls.is_empty(){message["tool_calls"]=json!(tool_calls);}
+   let finish=if has_tools{"tool_calls".to_owned()}else{openai_finish_reason(c.and_then(|x|x.get("finishReason")).and_then(Value::as_str).unwrap_or("STOP"))};
+   let usage=v.get("usageMetadata");
+   let input=usage.and_then(|u|u.get("promptTokenCount")).and_then(Value::as_u64).unwrap_or(0);
+   let output=usage.and_then(|u|u.get("candidatesTokenCount")).and_then(Value::as_u64).unwrap_or(0);
+   json!({"id":format!("chatcmpl-{}",uuid::Uuid::new_v4()),"object":"chat.completion","created":Utc::now().timestamp(),"model":model,"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":{"prompt_tokens":input,"completion_tokens":output,"total_tokens":input.saturating_add(output)}})
+  },
   _=>return raw.to_vec()
  };serde_json::to_vec(&out).unwrap_or_else(|_|raw.to_vec())
 }
-fn openai_stream_line(protocol:&str,line:&[u8],id:&str,model:&str)->(Vec<u8>,u64,u64,bool){
- let text=match std::str::from_utf8(line){Ok(v)=>v,Err(_)=>return(line.to_vec(),0,0,false)};
- if protocol=="OpenAI-compatible"{if let Some(data)=text.trim().strip_prefix("data:"){if let Ok(v)=serde_json::from_str::<Value>(data.trim()){return(line.to_vec(),v.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0),v.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0),data.trim()=="[DONE]");}}return(line.to_vec(),0,0,false)}
- let Some(data)=text.trim().strip_prefix("data:")else{return(Vec::new(),0,0,false)};let data=data.trim();if data=="[DONE]"{return(b"data: [DONE]\n\n".to_vec(),0,0,true)}let Ok(v)=serde_json::from_str::<Value>(data)else{return(Vec::new(),0,0,false)};let mut input=0u64;let mut output=0u64;let mut chunks:Vec<Value>=Vec::new();let mut done=false;
- if protocol=="Anthropic"{match v.get("type").and_then(Value::as_str).unwrap_or(""){
-  "message_start"=>input=v.pointer("/message/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0),
-  "content_block_start"=>{if v.pointer("/content_block/type").and_then(Value::as_str)==Some("tool_use"){let index=v.get("index").and_then(Value::as_u64).unwrap_or(0);chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":index,"id":v.pointer("/content_block/id"),"type":"function","function":{"name":v.pointer("/content_block/name"),"arguments":""}}]},"finish_reason":null}]}));}},
-  "content_block_delta"=>{let index=v.get("index").and_then(Value::as_u64).unwrap_or(0);if let Some(t)=v.pointer("/delta/text").and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]}));}else if let Some(partial)=v.pointer("/delta/partial_json").and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":index,"function":{"arguments":partial}}]},"finish_reason":null}]}));}},
-  "message_delta"=>{output=v.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);let stop=v.pointer("/delta/stop_reason").and_then(Value::as_str).unwrap_or("stop");let finish=if stop=="end_turn"||stop=="stop_sequence"{"stop"}else if stop=="max_tokens"{"length"}else if stop=="tool_use"{"tool_calls"}else{stop};chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{},"finish_reason":finish}]}));},
-  "message_stop"=>done=true,_=>{}
- }}else{
-  input=v.pointer("/usageMetadata/promptTokenCount").and_then(Value::as_u64).unwrap_or(0);output=v.pointer("/usageMetadata/candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0);let candidate=v.pointer("/candidates/0");if let Some(parts)=candidate.and_then(|x|x.pointer("/content/parts")).and_then(Value::as_array){for(i,part)in parts.iter().enumerate(){if let Some(t)=part.get("text").and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]}));}if let Some(call)=part.get("functionCall"){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":i,"id":format!("call_{i}"),"type":"function","function":{"name":call.get("name"),"arguments":call.get("args").map(Value::to_string).unwrap_or_else(||"{}".into())}}]},"finish_reason":null}]}));}}}if let Some(reason)=candidate.and_then(|x|x.get("finishReason")).and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{},"finish_reason":reason.to_lowercase()}]}));}
+#[derive(Default)]struct StreamState{input_tokens:u64,output_tokens:u64,done:bool,tool_calls:u64,blocks:HashMap<u64,u64>}
+fn openai_stream_line(protocol:&str,line:&[u8],id:&str,model:&str,state:&mut StreamState)->Vec<u8>{
+ let text=match std::str::from_utf8(line){Ok(v)=>v,Err(_)=>return line.to_vec()};
+ if protocol=="OpenAI-compatible"{
+  if let Some(data)=text.trim().strip_prefix("data:"){
+   let data=data.trim();
+   if data=="[DONE]"{state.done=true;return line.to_vec();}
+   if let Ok(v)=serde_json::from_str::<Value>(data){if let Some(usage)=v.get("usage"){state.input_tokens=state.input_tokens.max(usage.pointer("/prompt_tokens").and_then(Value::as_u64).unwrap_or(0));state.output_tokens=state.output_tokens.max(usage.pointer("/completion_tokens").and_then(Value::as_u64).unwrap_or(0));}}
+  }
+  return line.to_vec();
  }
- let mut bytes=Vec::new();for chunk in chunks{bytes.extend_from_slice(format!("data: {}\n\n",chunk).as_bytes());}if done{bytes.extend_from_slice(b"data: [DONE]\n\n");}(bytes,input,output,done)
+ let Some(data)=text.trim().strip_prefix("data:")else{return Vec::new()};
+ let data=data.trim();if data=="[DONE]"{state.done=true;return b"data: [DONE]\n\n".to_vec();}
+ let Ok(v)=serde_json::from_str::<Value>(data)else{return Vec::new()};
+ let mut chunks:Vec<Value>=Vec::new();
+ if protocol=="Anthropic"{match v.get("type").and_then(Value::as_str).unwrap_or(""){
+  "message_start"=>{if let Some(usage)=v.pointer("/message/usage"){state.input_tokens=usage.pointer("/input_tokens").and_then(Value::as_u64).unwrap_or(0).saturating_add(usage.pointer("/cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0)).saturating_add(usage.pointer("/cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0));state.output_tokens=usage.pointer("/output_tokens").and_then(Value::as_u64).unwrap_or(0);}},
+  "content_block_start"=>{if v.pointer("/content_block/type").and_then(Value::as_str)==Some("tool_use"){let index=v.get("index").and_then(Value::as_u64).unwrap_or(0);let tool_index=state.tool_calls;state.tool_calls+=1;state.blocks.insert(index,tool_index);chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":tool_index,"id":v.pointer("/content_block/id"),"type":"function","function":{"name":v.pointer("/content_block/name"),"arguments":""}}]},"finish_reason":null}]}));}},
+  "content_block_delta"=>{let index=v.get("index").and_then(Value::as_u64).unwrap_or(0);if let Some(t)=v.pointer("/delta/text").and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]}));}else if let Some(partial)=v.pointer("/delta/partial_json").and_then(Value::as_str){let tool_index=state.blocks.get(&index).copied().unwrap_or(0);chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":tool_index,"function":{"arguments":partial}}]},"finish_reason":null}]}));}},
+  "message_delta"=>{state.output_tokens=state.output_tokens.max(v.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0));chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{},"finish_reason":openai_finish_reason(v.pointer("/delta/stop_reason").and_then(Value::as_str).unwrap_or("stop"))}]}));},
+  "message_stop"=>state.done=true,_=>{}
+ }}else{
+  state.input_tokens=state.input_tokens.max(v.pointer("/usageMetadata/promptTokenCount").and_then(Value::as_u64).unwrap_or(0));state.output_tokens=state.output_tokens.max(v.pointer("/usageMetadata/candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0));let candidate=v.pointer("/candidates/0");if let Some(parts)=candidate.and_then(|x|x.pointer("/content/parts")).and_then(Value::as_array){for part in parts{if let Some(t)=part.get("text").and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]}));}if let Some(call)=part.get("functionCall"){let tool_index=state.tool_calls;state.tool_calls+=1;chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":tool_index,"id":format!("call_{tool_index}"),"type":"function","function":{"name":call.get("name"),"arguments":call.get("args").map(Value::to_string).unwrap_or_else(||"{}".into())}}]},"finish_reason":null}]}));}}}if let Some(reason)=candidate.and_then(|x|x.get("finishReason")).and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{},"finish_reason":openai_finish_reason(reason)}]}));}
+ }
+ let mut bytes=Vec::new();for chunk in chunks{bytes.extend_from_slice(format!("data: {}\n\n",chunk).as_bytes());}if state.done{bytes.extend_from_slice(b"data: [DONE]\n\n");}bytes
 }
 
-async fn chat(State(s):State<Shared>,headers:HeaderMap,Json(mut payload):Json<Value>)->Response{
- let c=s.config.read().await.clone();if !authorized(&headers,&c.local_api_key){return api_response(StatusCode::UNAUTHORIZED,json!({"error":{"message":"Invalid local API key"}}));}let declared=headers.get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<usize>().ok()).unwrap_or(0);if declared>c.max_body_bytes||payload.to_string().len()>c.max_body_bytes{return api_response(StatusCode::PAYLOAD_TOO_LARGE,json!({"error":{"message":"Request exceeds configured body limit"}}));}if c.compact_json_tool_results{compact_json_tool_results(&mut payload);}let requested=payload.get("model").and_then(Value::as_str).unwrap_or("auto").to_string();if !c.allowed_models.is_empty()&&!c.allowed_models.contains(&requested){return api_response(StatusCode::FORBIDDEN,json!({"error":{"message":"Model is not allowed"}}));}
+fn alias_candidates(c:&Config,target:&str)->Vec<(Provider,String)>{let target=target.trim();if target.is_empty(){return Vec::new();}for p in c.providers.iter().filter(|p|p.enabled){if let Some(model)=target.strip_prefix(p.name.as_str()).and_then(|rest|rest.strip_prefix('/')){if p.models.iter().any(|m|m==model){return vec![(p.clone(),model.to_owned())];}}}c.providers.iter().filter(|p|p.enabled&&p.models.iter().any(|m|m==target)).map(|p|(p.clone(),target.to_owned())).collect()}
+async fn chat(State(s):State<Shared>,headers:HeaderMap,body:axum::body::Bytes)->Response{
+ let c=s.config.read().await.clone();
+ if !authorized(&headers,&c.local_api_key){return api_response(StatusCode::UNAUTHORIZED,json!({"error":{"message":"Invalid local API key"}}));}
+ if body.len()>c.max_body_bytes.max(1){return api_response(StatusCode::PAYLOAD_TOO_LARGE,json!({"error":{"message":"Request exceeds configured body limit"}}));}
+ let mut payload:Value=match serde_json::from_slice(&body){Ok(payload)=>payload,Err(error)=>return api_response(StatusCode::BAD_REQUEST,json!({"error":{"message":format!("Invalid JSON body: {error}")}}))};
+ if !payload.is_object(){return api_response(StatusCode::BAD_REQUEST,json!({"error":{"message":"Request body must be a JSON object"}}));}
+ if !payload.get("messages").map(Value::is_array).unwrap_or(false){return api_response(StatusCode::BAD_REQUEST,json!({"error":{"message":"messages must be an array"}}));}
+ if c.compact_json_tool_results{compact_json_tool_results(&mut payload);}
+ let requested=payload.get("model").and_then(Value::as_str).unwrap_or("auto").to_string();
+ if !c.allowed_models.is_empty()&&!c.allowed_models.contains(&requested){return api_response(StatusCode::FORBIDDEN,json!({"error":{"message":"Model is not allowed"}}));}
  if c.rpm_limit>0{let mut q=s.request_times.lock().unwrap_or_else(|x|x.into_inner());let now=Instant::now();while q.front().map(|t|now.duration_since(*t)>=Duration::from_secs(60)).unwrap_or(false){q.pop_front();}if q.len()>=c.rpm_limit as usize{return api_response(StatusCode::TOO_MANY_REQUESTS,json!({"error":{"message":"Rate limit exceeded"}}));}q.push_back(now);}if !take_slot(&s.active,c.max_concurrent){return api_response(StatusCode::TOO_MANY_REQUESTS,json!({"error":{"message":"Concurrency limit reached"}}));}let slot=Slot(s.active.clone());
- let mut candidates:Vec<(Provider,String)>=Vec::new();if let Some(targets)=c.model_aliases.get(&requested){for target in targets{let(provider_name,model_name)=target.split_once('/').unwrap_or(("",target.as_str()));for p in c.providers.iter().filter(|p|p.enabled&&(provider_name.is_empty()||p.name.as_str()==provider_name)){if p.models.iter().any(|m|m.as_str()==model_name){candidates.push((p.clone(),model_name.to_string()));}}}}else{for p in c.providers.iter().filter(|p|p.enabled){for model in &p.models{if requested=="auto"||requested=="router-auto"||model==&requested{candidates.push((p.clone(),model.clone()));}}}}if candidates.is_empty(){return api_response(StatusCode::SERVICE_UNAVAILABLE,json!({"error":{"message":"No route matches requested model"}}));}
+ let mut candidates:Vec<(Provider,String)>=if let Some(targets)=c.model_aliases.get(&requested){targets.iter().flat_map(|target|alias_candidates(&c,target)).collect()}else{let mut out=Vec::new();for p in c.providers.iter().filter(|p|p.enabled){for model in &p.models{if requested=="auto"||requested=="router-auto"||model==&requested{out.push((p.clone(),model.clone()));}}}out};
+ if candidates.is_empty(){return api_response(StatusCode::SERVICE_UNAVAILABLE,json!({"error":{"message":"No route matches requested model"}}));}
  let routing_metrics=s.metrics.read().await.clone();if c.auto_sort_models{candidates.sort_by(|a,b|model_tier(&a.0,&a.1).cmp(&model_tier(&b.0,&b.1)).then_with(||model_score(&b.0,&b.1,&routing_metrics,&c.routing_strategy).partial_cmp(&model_score(&a.0,&a.1,&routing_metrics,&c.routing_strategy)).unwrap_or(std::cmp::Ordering::Equal)).then_with(||model_key(&a.0,&a.1).cmp(&model_key(&b.0,&b.1))));}else{let positions:BTreeMap<String,usize>=model_order_keys(&c).into_iter().enumerate().map(|(i,k)|(k,i)).collect();candidates.sort_by(|a,b|model_tier(&a.0,&a.1).cmp(&model_tier(&b.0,&b.1)).then_with(||positions.get(&model_key(&a.0,&a.1)).copied().unwrap_or(usize::MAX).cmp(&positions.get(&model_key(&b.0,&b.1)).copied().unwrap_or(usize::MAX))));}
- let first_active=candidates.iter().position(|(p,_)|!s.circuit.lock().unwrap_or_else(|x|x.into_inner()).get(&p.name).map(|(_,t)|t.elapsed()<Duration::from_secs(30)).unwrap_or(false)).unwrap_or(candidates.len()-1);
- for(idx,(p,model))in candidates.iter().enumerate(){let cooling=s.circuit.lock().unwrap_or_else(|x|x.into_inner()).get(&p.name).map(|(_,t)|t.elapsed()<Duration::from_secs(30)).unwrap_or(false);if cooling&&idx+1<candidates.len(){continue;}let is_first=idx==first_active;
-  for attempt in 0..=c.max_retries{payload["model"]=json!(model);let client=client_for(&s,p);let streaming=payload.get("stream").and_then(Value::as_bool).unwrap_or(false);let upstream_payload=protocol_payload(p,model,&payload);let url=protocol_url(p,model,streaming);let mut req=client.post(url).timeout(Duration::from_secs(c.timeout_secs.clamp(1,600))).json(&upstream_payload);for name in &c.forward_headers{if let Ok(h)=header::HeaderName::from_bytes(name.as_bytes()){if let Some(v)=headers.get(&h){req=req.header(h,v.clone());}}}let req=protocol_headers(p,req);let start=Instant::now();
+ let first_active=candidates.iter().position(|(p,_)|!provider_cooling(&s.circuit,&p.name)).unwrap_or(candidates.len()-1);
+ for(idx,(p,model))in candidates.iter().enumerate(){let cooling=provider_cooling(&s.circuit,&p.name);if cooling&&idx+1<candidates.len(){continue;}let is_first=idx==first_active;
+  for attempt in 0..=c.max_retries{payload["model"]=json!(model);let client=client_for(&s,p);let streaming=payload.get("stream").and_then(Value::as_bool).unwrap_or(false);let upstream_payload=protocol_payload(p,model,&payload);let url=protocol_url(p,model,streaming);let timeout=Duration::from_secs(c.timeout_secs.clamp(1,600));let mut req=client.post(url).json(&upstream_payload);if !streaming{req=req.timeout(timeout);}for name in &c.forward_headers{if let Ok(h)=header::HeaderName::from_bytes(name.as_bytes()){if let Some(v)=headers.get(&h){req=req.header(h,v.clone());}}}let req=protocol_headers(p,req);let start=Instant::now();
    match req.send().await{
-    Ok(up)=>{let status=up.status();if status.is_success(){if streaming{let mut rb=Response::builder().status(status);if p.protocol=="OpenAI-compatible"{for h in [header::CONTENT_TYPE,header::CACHE_CONTROL]{if let Some(v)=up.headers().get(&h){rb=rb.header(h,v.clone());}}}else{rb=rb.header(header::CONTENT_TYPE,"text/event-stream");}rb=rb.header(header::CACHE_CONTROL,"no-cache, no-transform").header("x-accel-buffering","no");let s2=s.clone();let pn=p.name.clone();let mn=model.clone();let rm=requested.clone();let proto=p.protocol.clone();let fallback=idx>first_active;let first=is_first&&attempt==0;let latency=start.elapsed().as_millis()as u64;let id=format!("chatcmpl-{}",uuid::Uuid::new_v4());let slot_guard=slot;let mut upstream=up.bytes_stream();let stream=async_stream::stream!{let mut buffer=Vec::<u8>::new();let mut input=0u64;let mut output=0u64;let mut done=false;while let Some(next)=upstream.next().await{let chunk=match next{Ok(chunk)=>chunk,Err(error)=>{yield Err::<Vec<u8>,std::io::Error>(std::io::Error::new(std::io::ErrorKind::Other,error));return;}};buffer.extend_from_slice(&chunk);let mut consumed=0;while let Some(relative)=buffer[consumed..].iter().position(|b|*b==b'\n'){let end=consumed+relative+1;let(out,i,o,is_done)=openai_stream_line(&proto,&buffer[consumed..end],&id,&mn);input=input.max(i);output=output.max(o);done|=is_done;consumed=end;if !out.is_empty(){yield Ok::<Vec<u8>,std::io::Error>(out);}}if consumed>0{buffer.drain(..consumed);}}if !buffer.is_empty(){let(out,i,o,is_done)=openai_stream_line(&proto,&buffer,&id,&mn);input=input.max(i);output=output.max(o);done|=is_done;if !out.is_empty(){yield Ok::<Vec<u8>,std::io::Error>(out);}}if proto!="OpenAI-compatible"&&!done{yield Ok::<Vec<u8>,std::io::Error>(b"data: [DONE]\n\n".to_vec());}record(&s2,ev(&rm,&pn,&mn,if fallback{"已切换"}else{"成功"},latency,input,output,0,"SSE 流完成"),true,fallback,first).await;drop(slot_guard);};rb=with_route_headers(rb,p,model,if c.auto_sort_models{&c.routing_strategy}else{"manual"},latency);return rb.body(Body::from_stream(stream)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"response build error"})));}
-      let hs=up.headers().clone();let raw=match up.bytes().await{Ok(b)=>b,Err(e)=>{record(&s,ev(&requested,&p.name,model,"读取响应失败",start.elapsed().as_millis()as u64,0,0,attempt as u32,&e.to_string()),false,idx>first_active,is_first&&attempt==0).await;break;}};let bytes=normalize_response(&p.protocol,model,&raw);let v:Value=serde_json::from_slice(&bytes).unwrap_or(Value::Null);let input=v.pointer("/usage/prompt_tokens").or_else(||v.pointer("/usage/input_tokens")).and_then(Value::as_u64).unwrap_or(0);let output=v.pointer("/usage/completion_tokens").or_else(||v.pointer("/usage/output_tokens")).and_then(Value::as_u64).unwrap_or(0);record(&s,ev(&requested,&p.name,model,if idx>first_active{"已切换"}else{"成功"},start.elapsed().as_millis()as u64,input,output,attempt as u32,"上游响应正常"),true,idx>first_active,is_first&&attempt==0).await;let mut rb=Response::builder().status(status);if p.protocol!="OpenAI-compatible"{rb=rb.header(header::CONTENT_TYPE,"application/json");}else{for h in [header::CONTENT_TYPE,header::CACHE_CONTROL]{if let Some(v)=hs.get(&h){rb=rb.header(h,v.clone());}}}rb=with_route_headers(rb,p,model,if c.auto_sort_models{&c.routing_strategy}else{"manual"},start.elapsed().as_millis()as u64);return rb.body(Body::from(bytes)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"response build error"})));}
-      let retry_after=retry_after_secs(up.headers());let bytes=up.bytes().await.unwrap_or_default();let detail=String::from_utf8_lossy(&bytes).chars().take(240).collect::<String>();let retry=status==StatusCode::TOO_MANY_REQUESTS||status.is_server_error()||status==StatusCode::UNAUTHORIZED||status==StatusCode::FORBIDDEN||status==StatusCode::REQUEST_TIMEOUT;record(&s,ev(&requested,&p.name,model,if retry{"上游失败 · 重试"}else{"请求失败"},start.elapsed().as_millis()as u64,0,0,attempt as u32,&detail),false,idx>first_active,is_first&&attempt==0).await;if retry&&attempt<c.max_retries{let delay=retry_after.map(|seconds|Duration::from_secs(seconds.min(60))).unwrap_or_else(||Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5))));tokio::time::sleep(delay).await;continue;}if !retry{return Response::builder().status(status).header(header::CONTENT_TYPE,"application/json").body(Body::from(bytes)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"upstream error"})));}break;
+    Ok(up)=>{let status=up.status();if status.is_success(){if streaming{
+     let mut rb=Response::builder().status(status);if p.protocol=="OpenAI-compatible"{for h in [header::CONTENT_TYPE,header::CACHE_CONTROL]{if let Some(v)=up.headers().get(&h){rb=rb.header(h,v.clone());}}}else{rb=rb.header(header::CONTENT_TYPE,"text/event-stream");}rb=rb.header(header::CACHE_CONTROL,"no-cache, no-transform").header("x-accel-buffering","no");
+     let s2=s.clone();let pn=p.name.clone();let mn=model.clone();let rm=requested.clone();let proto=p.protocol.clone();let fallback=idx>first_active;let first=is_first&&attempt==0;let latency=start.elapsed().as_millis()as u64;let id=format!("chatcmpl-{}",uuid::Uuid::new_v4());let idle=Duration::from_secs(c.timeout_secs.clamp(1,600));let slot_guard=slot;let mut upstream=up.bytes_stream();
+     let stream=async_stream::stream!{
+      let mut buffer=Vec::<u8>::new();let mut state=StreamState::default();
+      loop{
+       let chunk=match tokio::time::timeout(idle,upstream.next()).await{
+        Err(_)=>{record(&s2,ev(&rm,&pn,&mn,"读取响应失败",latency,state.input_tokens,state.output_tokens,0,"SSE 空闲超时"),false,fallback,first).await;yield Err::<Vec<u8>,std::io::Error>(std::io::Error::new(std::io::ErrorKind::TimedOut,"upstream stream idle timeout"));drop(slot_guard);return;},
+        Ok(None)=>break,
+        Ok(Some(Ok(chunk)))=>chunk,
+        Ok(Some(Err(error)))=>{record(&s2,ev(&rm,&pn,&mn,"读取响应失败",latency,state.input_tokens,state.output_tokens,0,&error.to_string()),false,fallback,first).await;yield Err::<Vec<u8>,std::io::Error>(std::io::Error::other(error));drop(slot_guard);return;},
+       };
+       buffer.extend_from_slice(&chunk);let mut consumed=0;
+       while let Some(relative)=buffer[consumed..].iter().position(|b|*b==b'\n'){let end=consumed+relative+1;let out=openai_stream_line(&proto,&buffer[consumed..end],&id,&mn,&mut state);consumed=end;if !out.is_empty(){yield Ok::<Vec<u8>,std::io::Error>(out);}}
+       if consumed>0{buffer.drain(..consumed);}
+      }
+      if !buffer.is_empty(){let out=openai_stream_line(&proto,&buffer,&id,&mn,&mut state);if !out.is_empty(){yield Ok::<Vec<u8>,std::io::Error>(out);}}
+      if !state.done{yield Ok::<Vec<u8>,std::io::Error>(b"data: [DONE]\n\n".to_vec());}
+      record(&s2,ev(&rm,&pn,&mn,if fallback{"已切换"}else{"成功"},latency,state.input_tokens,state.output_tokens,0,"SSE 流完成"),true,fallback,first).await;
+      drop(slot_guard);
+     };
+     rb=with_route_headers(rb,p,model,if c.auto_sort_models{&c.routing_strategy}else{"manual"},latency);return rb.body(Body::from_stream(stream)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"response build error"})));
     }
-    Err(e)=>{record(&s,ev(&requested,&p.name,model,"连接失败 · 重试",start.elapsed().as_millis()as u64,0,0,attempt as u32,&e.to_string()),false,idx>first_active,is_first&&attempt==0).await;if attempt<c.max_retries{tokio::time::sleep(Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5)))).await;continue;}break;}
+      let hs=up.headers().clone();let raw=match up.bytes().await{Ok(b)=>b,Err(e)=>{record(&s,ev(&requested,&p.name,model,"读取响应失败",start.elapsed().as_millis()as u64,0,0,attempt as u32,&e.to_string()),false,idx>first_active,is_first&&attempt==0).await;break;}};let bytes=normalize_response(&p.protocol,model,&raw);let v:Value=serde_json::from_slice(&bytes).unwrap_or(Value::Null);let input=v.pointer("/usage/prompt_tokens").or_else(||v.pointer("/usage/input_tokens")).and_then(Value::as_u64).unwrap_or(0);let output=v.pointer("/usage/completion_tokens").or_else(||v.pointer("/usage/output_tokens")).and_then(Value::as_u64).unwrap_or(0);record(&s,ev(&requested,&p.name,model,if idx>first_active{"已切换"}else{"成功"},start.elapsed().as_millis()as u64,input,output,attempt as u32,"上游响应正常"),true,idx>first_active,is_first&&attempt==0).await;let mut rb=Response::builder().status(status);if p.protocol!="OpenAI-compatible"{rb=rb.header(header::CONTENT_TYPE,"application/json");}else{for h in [header::CONTENT_TYPE,header::CACHE_CONTROL]{if let Some(v)=hs.get(&h){rb=rb.header(h,v.clone());}}}rb=with_route_headers(rb,p,model,if c.auto_sort_models{&c.routing_strategy}else{"manual"},start.elapsed().as_millis()as u64);return rb.body(Body::from(bytes)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"response build error"})));}
+      let retry_after=retry_after_secs(up.headers());
+      let bytes=up.bytes().await.unwrap_or_default();
+      let detail=String::from_utf8_lossy(&bytes).chars().take(240).collect::<String>();
+      let retry_same=status==StatusCode::TOO_MANY_REQUESTS||status.is_server_error()||status==StatusCode::REQUEST_TIMEOUT;
+      let failover=retry_same||status==StatusCode::UNAUTHORIZED||status==StatusCode::FORBIDDEN;
+      let will_retry=retry_same&&attempt<c.max_retries;
+      let label=if will_retry{"上游失败 · 重试"}else if status==StatusCode::UNAUTHORIZED||status==StatusCode::FORBIDDEN{"上游拒绝"}else if failover{"上游失败"}else{"请求失败"};
+      record(&s,ev(&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,attempt as u32,&detail),false,idx>first_active,is_first&&attempt==0).await;
+      if will_retry{let delay=retry_after.map(|seconds|Duration::from_secs(seconds.min(60))).unwrap_or_else(||Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5))));tokio::time::sleep(delay).await;continue;}
+      if !failover{return Response::builder().status(status).header(header::CONTENT_TYPE,"application/json").body(Body::from(bytes)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"upstream error"})));}
+      break;
+    }
+    Err(e)=>{let will_retry=attempt<c.max_retries;let label=if will_retry{"连接失败 · 重试"}else{"连接失败"};record(&s,ev(&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,attempt as u32,&e.to_string()),false,idx>first_active,is_first&&attempt==0).await;if will_retry{tokio::time::sleep(Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5)))).await;continue;}break;}
    }
   }
  }
@@ -150,30 +271,46 @@ fn make_tray_icon()->Option<(tray_icon::TrayIcon,[tray_icon::menu::MenuId;5])>{
 fn config_dir()->Option<PathBuf>{if cfg!(target_os="windows"){std::env::var_os("APPDATA").map(PathBuf::from).map(|p|p.join("LLMRouter"))}else if cfg!(target_os="macos"){std::env::var_os("HOME").map(PathBuf::from).map(|p|p.join("Library").join("Application Support").join("LLMRouter"))}else{std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).map(|p|p.join("llmrouter")).or_else(||std::env::var_os("HOME").map(PathBuf::from).map(|p|p.join(".config").join("llmrouter")))}}
 fn cfg_path()->PathBuf{config_dir().unwrap_or_else(||std::env::current_dir().unwrap_or_default()).join("llmrouter.json")}
 fn legacy_cfg_path()->Option<PathBuf>{let mut candidates=Vec::new();if let Ok(path)=std::env::current_dir(){candidates.push(path.join("llmrouter.json"));}if let Ok(exe)=std::env::current_exe(){if let Some(parent)=exe.parent(){candidates.push(parent.join("llmrouter.json"));}}candidates.into_iter().find(|path|path.is_file())}
-fn load_config()->Config{let path=cfg_path();let mut source=path.clone();let text=match fs::read_to_string(&path){Ok(text)=>text,Err(_)=>if let Some(old)=legacy_cfg_path(){source=old.clone();fs::read_to_string(old).unwrap_or_default()}else{String::new()}};let migrate=source!=path;let legacy:Value=serde_json::from_str(&text).unwrap_or(Value::Null);let mut c:Config=serde_json::from_str(&text).unwrap_or_default();let raw_providers=legacy.get("providers").and_then(Value::as_array);let mut needs_save=migrate;let mut credentials_saved=true;if let Ok(e)=keyring::Entry::new("llmrouter","gateway-key"){if let Ok(k)=e.get_password(){c.local_api_key=k;}}for(i,p)in c.providers.iter_mut().enumerate(){if raw_providers.and_then(|items|items.get(i)).and_then(|item|item.get("id")).and_then(Value::as_str).filter(|id|!id.is_empty()).is_none()&&raw_providers.is_some(){needs_save=true;}if p.id.is_empty(){p.id=uuid::Uuid::new_v4().to_string();needs_save=true;}if let Ok(e)=keyring::Entry::new("llmrouter",&p.id){if let Ok(k)=e.get_password(){p.api_key=k;}}if p.api_key.is_empty(){p.api_key=legacy.pointer(&format!("/providers/{i}/api_key")).and_then(Value::as_str).unwrap_or("").into();if !p.api_key.is_empty(){match keyring::Entry::new("llmrouter",&p.id){Ok(e)=>if e.set_password(&p.api_key).is_err(){credentials_saved=false;},Err(_)=>credentials_saved=false}}}}if needs_save&&credentials_saved{save_config(&c);}c}
+fn load_config()->Config{let path=cfg_path();let mut source=path.clone();let text=match fs::read_to_string(&path){Ok(text)=>text,Err(_)=>if let Some(old)=legacy_cfg_path(){source=old.clone();fs::read_to_string(old).unwrap_or_default()}else{String::new()}};let migrate=source!=path;let legacy:Value=serde_json::from_str(&text).unwrap_or(Value::Null);let mut c:Config=serde_json::from_str(&text).unwrap_or_default();let raw_providers=legacy.get("providers").and_then(Value::as_array);let mut needs_save=migrate;let mut credentials_saved=true;if let Ok(e)=keyring::Entry::new("llmrouter","gateway-key"){if let Ok(k)=e.get_password(){c.local_api_key=k;}}let mut seen_ids=std::collections::HashSet::new();for(i,p)in c.providers.iter_mut().enumerate(){if raw_providers.and_then(|items|items.get(i)).and_then(|item|item.get("id")).and_then(Value::as_str).filter(|id|!id.is_empty()).is_none()&&raw_providers.is_some(){needs_save=true;}if p.id.is_empty()||!seen_ids.insert(p.id.clone()){p.id=uuid::Uuid::new_v4().to_string();seen_ids.insert(p.id.clone());needs_save=true;}if let Ok(e)=keyring::Entry::new("llmrouter",&p.id){if let Ok(k)=e.get_password(){p.api_key=k;}}if p.api_key.is_empty(){p.api_key=legacy.pointer(&format!("/providers/{i}/api_key")).and_then(Value::as_str).unwrap_or("").into();if !p.api_key.is_empty(){match keyring::Entry::new("llmrouter",&p.id){Ok(e)=>if e.set_password(&p.api_key).is_err(){credentials_saved=false;},Err(_)=>credentials_saved=false}}}}if needs_save&&credentials_saved{save_config(&c);}c}
 fn save_config(c:&Config)->bool{let path=cfg_path();if let Some(parent)=path.parent(){if fs::create_dir_all(parent).is_err(){return false;}}let Ok(data)=serde_json::to_vec_pretty(c)else{return false;};if fs::write(&path,data).is_err(){return false;}#[cfg(unix)]{use std::os::unix::fs::PermissionsExt;if fs::set_permissions(path,fs::Permissions::from_mode(0o600)).is_err(){return false;}}true}
+fn validate_config(c:&Config)->Result<(),String>{
+ if c.listen_port<1024{return Err("监听端口需在 1024-65535 之间".into());}
+ let mut names=std::collections::HashSet::new();
+ for p in &c.providers{
+  if p.name.trim().is_empty(){return Err("供应商名称不能为空".into());}
+  if !names.insert(p.name.trim().to_string()){return Err(format!("供应商名称重复：{}",p.name));}
+  match url::Url::parse(&p.base_url){Ok(parsed)if parsed.scheme()=="http"||parsed.scheme()=="https"=>{},_=>return Err(format!("{} 的 Base URL 不是有效的 http/https 地址",p.name))}
+  if !p.proxy_url.trim().is_empty(){match url::Url::parse(p.proxy_url.trim()){Ok(parsed)if matches!(parsed.scheme(),"http"|"https"|"socks5"|"socks5h")=>{},_=>return Err(format!("{} 的代理地址无效",p.name))}}
+  if !p.headers_json.trim().is_empty(){match serde_json::from_str::<Value>(&p.headers_json){Ok(Value::Object(_))=>{},_=>return Err(format!("{} 的自定义 Header 不是 JSON 对象",p.name))}}
+ }
+ Ok(())
+}
 fn load_metrics(c:&Config)->Metrics{
-    let mut m=Metrics::default();
-    if let Ok(text)=fs::read_to_string(&c.log_file){
-        for line in text.lines(){
-            if let Ok(e)=serde_json::from_str::<RouteEvent>(line){
+    let mut m=Metrics::default();let mut events=VecDeque::new();
+    if let Ok(file)=fs::File::open(&c.log_file){
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(file).lines().map_while(|line|line.ok()){
+            if let Ok(e)=serde_json::from_str::<RouteEvent>(&line){
                 if e.new_request{m.requests+=1;}
                 if e.success{
                     m.successful+=1;m.input_tokens+=e.input_tokens;m.output_tokens+=e.output_tokens;m.cost_usd+=e.cost_usd;
                     if is_current_month(&e.at){let used=m.monthly_tokens_by_provider.entry(e.provider.clone()).or_default();*used=used.saturating_add(e.tokens);}
                 }else{m.failed_attempts+=1;}
-                if e.fallback{m.fallbacks+=1;}m.events.push(e);
+                if e.fallback{m.fallbacks+=1;}
+                events.push_back(e);if events.len()>5000{events.pop_front();}
             }
         }
     }
-    m.events.reverse();m.events.truncate(5000);m
+    m.events=events.into_iter().rev().collect();m
 }
-fn launch_server(port:u16,config:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLock<Metrics>>,circuit:Arc<Mutex<HashMap<String,(u32,Instant)>>>)->Result<tokio::sync::oneshot::Sender<()>,String>{let(ready_tx,ready_rx)=mpsc::channel();let(stop_tx,stop_rx)=tokio::sync::oneshot::channel();thread::spawn(move||{let rt=match tokio::runtime::Builder::new_multi_thread().enable_all().build(){Ok(r)=>r,Err(e)=>{let _=ready_tx.send(Err(e.to_string()));return;}};rt.block_on(async move{let listener=match tokio::net::TcpListener::bind(("127.0.0.1",port)).await{Ok(l)=>l,Err(e)=>{let _=ready_tx.send(Err(e.to_string()));return;}};let _=ready_tx.send(Ok(()));let state=Shared{config,metrics,active:Arc::new(AtomicUsize::new(0)),request_times:Arc::new(Mutex::new(VecDeque::new())),circuit,clients:Arc::new(Mutex::new(HashMap::new()))};let app=Router::new().route("/health",get(health)).route("/v1/models",get(model_list)).route("/v1/chat/completions",post(chat)).layer(DefaultBodyLimit::max(32*1024*1024)).with_state(state);let _=axum::serve(listener,app).with_graceful_shutdown(async{let _=stop_rx.await;}).await;});});ready_rx.recv_timeout(Duration::from_secs(4)).map_err(|e|e.to_string())??;Ok(stop_tx)}
+fn app_router(state:Shared)->Router{Router::new().route("/health",get(health)).route("/v1/models",get(model_list)).route("/v1/chat/completions",post(chat)).layer(DefaultBodyLimit::max(32*1024*1024)).with_state(state)}
+async fn bind_listener(port:u16)->Result<tokio::net::TcpListener,String>{let mut last=String::new();for _ in 0..20{match tokio::net::TcpListener::bind(("127.0.0.1",port)).await{Ok(listener)=>return Ok(listener),Err(error)=>last=error.to_string()}tokio::time::sleep(Duration::from_millis(50)).await;}Err(last)}
+fn launch_server(port:u16,config:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLock<Metrics>>,circuit:Arc<Mutex<HashMap<String,(u32,Instant)>>>)->Result<tokio::sync::oneshot::Sender<()>,String>{let(ready_tx,ready_rx)=mpsc::channel();let(stop_tx,stop_rx)=tokio::sync::oneshot::channel();thread::spawn(move||{let rt=match tokio::runtime::Builder::new_multi_thread().enable_all().build(){Ok(r)=>r,Err(e)=>{let _=ready_tx.send(Err(e.to_string()));return;}};rt.block_on(async move{let listener=match bind_listener(port).await{Ok(listener)=>listener,Err(error)=>{let _=ready_tx.send(Err(error));return;}};let _=ready_tx.send(Ok(()));let state=Shared{config,metrics,active:Arc::new(AtomicUsize::new(0)),request_times:Arc::new(Mutex::new(VecDeque::new())),circuit,clients:Arc::new(Mutex::new(HashMap::new())),port};let app=app_router(state);let notify=Arc::new(tokio::sync::Notify::new());let notify_wait=notify.clone();let notified=notify_wait.notified();tokio::pin!(notified);let shutdown={let notify=notify.clone();async move{let _=stop_rx.await;notify.notify_waiters();}};let server=axum::serve(listener,app).with_graceful_shutdown(shutdown);tokio::select!{_=server=>{},_=async move{notified.await;tokio::time::sleep(Duration::from_secs(5)).await;}=>{}}});});ready_rx.recv_timeout(Duration::from_secs(5)).map_err(|e|e.to_string())??;Ok(stop_tx)}
 
 #[derive(Clone,Copy,PartialEq)]enum Page{Overview,Providers,Activity,Settings}
 struct App{
     config:Config,shared:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLock<Metrics>>,circuit:Arc<Mutex<HashMap<String,(u32,Instant)>>>,rt:tokio::runtime::Runtime,
-    page:Page,running:bool,stop_tx:Option<tokio::sync::oneshot::Sender<()>>,status:String,
+    page:Page,running:bool,running_port:Option<u16>,stop_tx:Option<tokio::sync::oneshot::Sender<()>>,status:String,
     tray:Option<tray_icon::TrayIcon>,tray_ids:Option<[tray_icon::menu::MenuId;5]>,tray_events:Receiver<tray_icon::menu::MenuId>,start_minimized:bool,hidden_to_tray:bool,
     edit:bool,edit_index:Option<usize>,edit_provider:Provider,edit_models:String,show_key:bool,
     alias_text:String,allow_text:String,forward_text:String,export_path:String,import_path:String,filter:String,
@@ -182,21 +319,27 @@ struct App{
 impl App{
     fn new(ctx:egui::Context)->Self{
         let config=load_config();let metrics=load_metrics(&config);let shared=Arc::new(AsyncRwLock::new(config.clone()));let circuit=Arc::new(Mutex::new(HashMap::new()));let tray_pair=make_tray_icon();let(tray,tray_ids)=match tray_pair{Some((t,ids))=>(Some(t),Some(ids)),None=>(None,None)};let (tray_event_tx,tray_events)=mpsc::channel();if tray.is_some(){let repaint=ctx.clone();let show_id=tray_ids.as_ref().map(|ids|ids[0].clone());thread::spawn(move||{let receiver=tray_icon::menu::MenuEvent::receiver();while let Ok(event)=receiver.recv(){if show_id.as_ref()==Some(&event.id){repaint.send_viewport_cmd(egui::ViewportCommand::Visible(true));repaint.send_viewport_cmd(egui::ViewportCommand::Focus);}if tray_event_tx.send(event.id).is_err(){break;}repaint.request_repaint();}});}let start_minimized=std::env::args().any(|a|a=="--start-minimized");if config.start_at_login{let _=set_login_start(true);}
-        let mut a=Self{config,shared,metrics:Arc::new(AsyncRwLock::new(metrics)),circuit,tray,tray_ids,tray_events,start_minimized,hidden_to_tray:false,rt:tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Tokio runtime"),page:Page::Overview,running:false,stop_tx:None,status:"尚未启动".into(),edit:false,edit_index:None,edit_provider:Provider::default(),edit_models:String::new(),show_key:false,alias_text:String::new(),allow_text:String::new(),forward_text:String::new(),export_path:"llmrouter-export.json".into(),import_path:"llmrouter-export.json".into(),filter:String::new(),test_rx:None,test_status:String::new(),model_catalog:Vec::new(),model_fetch_rx:None,model_fetch_status:String::new(),toast:None,confirm_exit:false};
+        let mut a=Self{config,shared,metrics:Arc::new(AsyncRwLock::new(metrics)),circuit,tray,tray_ids,tray_events,start_minimized,hidden_to_tray:false,rt:tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Tokio runtime"),page:Page::Overview,running:false,running_port:None,stop_tx:None,status:"尚未启动".into(),edit:false,edit_index:None,edit_provider:Provider::default(),edit_models:String::new(),show_key:false,alias_text:String::new(),allow_text:String::new(),forward_text:String::new(),export_path:"llmrouter-export.json".into(),import_path:"llmrouter-export.json".into(),filter:String::new(),test_rx:None,test_status:String::new(),model_catalog:Vec::new(),model_fetch_rx:None,model_fetch_status:String::new(),toast:None,confirm_exit:false};
         a.alias_text=a.config.model_aliases.iter().map(|(k,v)|format!("{} = {}",k,v.join(","))).collect::<Vec<_>>().join("\n");a.allow_text=a.config.allowed_models.join("\n");a.forward_text=a.config.forward_headers.join("\n");
         if a.config.start_service_on_launch||a.start_minimized{a.start();}a
     }
-    fn start(&mut self){match launch_server(self.config.listen_port,self.shared.clone(),self.metrics.clone(),self.circuit.clone()){Ok(tx)=>{self.stop_tx=Some(tx);self.running=true;self.status=format!("运行中 · 127.0.0.1:{}",self.config.listen_port);self.toast=Some(("路由服务已启动".into(),3.0));},Err(e)=>{self.status=format!("启动失败：{e}");self.toast=Some((self.status.clone(),4.0));}}}
-    fn stop(&mut self){if let Some(tx)=self.stop_tx.take(){let _=tx.send(());}self.running=false;self.status="尚未启动".into();}
-    fn save(&mut self){let gateway_secure=if let Ok(e)=keyring::Entry::new("llmrouter","gateway-key"){if self.config.local_api_key.is_empty(){let _=e.delete_credential();true}else{e.set_password(&self.config.local_api_key).is_ok()}}else{false};let providers_secure=self.config.providers.iter().filter(|p|!p.api_key.is_empty()).all(|p|keyring::Entry::new("llmrouter",&p.id).and_then(|e|e.set_password(&p.api_key)).is_ok());let startup=set_login_start(self.config.start_at_login);let config_saved=save_config(&self.config);let c=self.config.clone();self.rt.block_on(async{*self.shared.write().await=c;});let msg=if !config_saved{format!("无法写入配置文件：{}",cfg_path().display())}else if let Err(e)=startup{format!("配置已保存，登录启动设置失败：{e}")}else if !gateway_secure||!providers_secure{"配置已保存，但系统凭据库未能保存所有密钥；请检查权限并重新输入密钥".into()}else{"设置已保存；密钥存于系统凭据库".into()};self.toast=Some((msg,6.0));}
+    fn start(&mut self){match launch_server(self.config.listen_port,self.shared.clone(),self.metrics.clone(),self.circuit.clone()){Ok(tx)=>{self.stop_tx=Some(tx);self.running=true;self.running_port=Some(self.config.listen_port);self.status=format!("运行中 · 127.0.0.1:{}",self.config.listen_port);self.toast=Some(("路由服务已启动".into(),3.0));},Err(e)=>{self.status=format!("启动失败：{e}");self.toast=Some((self.status.clone(),4.0));}}}
+    fn stop(&mut self){if let Some(tx)=self.stop_tx.take(){let _=tx.send(());}self.running=false;self.running_port=None;self.status="尚未启动".into();}
+    fn save(&mut self){let gateway_secure=if let Ok(e)=keyring::Entry::new("llmrouter","gateway-key"){if self.config.local_api_key.is_empty(){let _=e.delete_credential();true}else{e.set_password(&self.config.local_api_key).is_ok()}}else{false};let providers_secure=self.config.providers.iter().filter(|p|!p.api_key.is_empty()).all(|p|keyring::Entry::new("llmrouter",&p.id).and_then(|e|e.set_password(&p.api_key)).is_ok());let startup=set_login_start(self.config.start_at_login);let config_saved=save_config(&self.config);let c=self.config.clone();self.rt.block_on(async{*self.shared.write().await=c;});let msg=if !config_saved{format!("无法写入配置文件：{}",cfg_path().display())}else if let Err(e)=startup{format!("配置已保存，登录启动设置失败：{e}")}else if !gateway_secure||!providers_secure{"配置已保存，但系统凭据库未能保存所有密钥；请检查权限并重新输入密钥".into()}else{"设置已保存；密钥存于系统凭据库".into()};self.toast=Some((msg,6.0));let restart=self.running&&self.running_port!=Some(self.config.listen_port);if restart{self.stop();self.start();if self.running{self.toast=Some((format!("设置已保存；路由服务已在 127.0.0.1:{} 重启",self.config.listen_port),6.0));}}}
     fn open_editor(&mut self,index:Option<usize>){self.edit_index=index;self.edit_provider=index.and_then(|i|self.config.providers.get(i).cloned()).unwrap_or_default();self.edit_models=self.edit_provider.models.join("\n");self.model_catalog.clear();self.model_fetch_status.clear();self.edit=true;self.show_key=false;}
     fn fetch_model_list(&mut self){let p=self.edit_provider.clone();if p.base_url.trim().is_empty(){self.model_fetch_status="请先填写供应商 Base URL".into();return;}let provider_id=p.id.clone();let(tx,rx)=mpsc::channel();self.model_fetch_rx=Some(rx);self.model_catalog.clear();self.model_fetch_status=format!("正在获取 {} 的模型…",p.name);thread::spawn(move||{let result=(||->Result<Vec<(String,ModelInfo)>,String>{let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|e.to_string())?;rt.block_on(async move{let url=model_list_url(&p);let req=protocol_headers(&p,build_client(&p).get(url));let response=req.timeout(Duration::from_secs(20)).send().await.map_err(|e|e.to_string())?;let status=response.status();let body=response.text().await.map_err(|e|e.to_string())?;if !status.is_success(){return Err(format!("HTTP {status}: {}",body.chars().take(220).collect::<String>()));}let value:Value=serde_json::from_str(&body).map_err(|e|format!("模型列表 JSON 解析失败：{e}"))?;let models=parse_model_catalog(&value);if models.is_empty(){Err("响应中没有找到 data/models 模型列表".into())}else{Ok(models)}})})();let _=tx.send((provider_id,result));});}
     fn append_catalog_model(&mut self,id:&str,info:&ModelInfo){if !self.edit_models.lines().any(|line|line.trim()==id){if !self.edit_models.trim().is_empty(){self.edit_models.push('\n');}self.edit_models.push_str(id);}self.edit_provider.model_info.insert(id.to_owned(),info.clone());}
-    fn save_editor(&mut self){let mut p=self.edit_provider.clone();p.name=p.name.trim().into();p.base_url=p.base_url.trim().trim_end_matches('/').into();p.chat_path=p.chat_path.trim().into();p.models=self.edit_models.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();if p.name.is_empty()||p.base_url.is_empty()||p.models.is_empty(){self.toast=Some(("请填写供应商名、Base URL 和至少一个模型".into(),4.0));return;}
+    fn save_editor(&mut self){let mut p=self.edit_provider.clone();p.name=p.name.trim().into();p.base_url=p.base_url.trim().trim_end_matches('/').into();p.chat_path=p.chat_path.trim().into();p.proxy_url=p.proxy_url.trim().into();if p.chat_path.is_empty(){p.chat_path=if p.protocol=="Anthropic"{"/v1/messages".into()}else{"/chat/completions".into()};}p.models=self.edit_models.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();let mut seen=std::collections::HashSet::new();p.models.retain(|model|seen.insert(model.clone()));if p.name.is_empty()||p.base_url.is_empty()||p.models.is_empty(){self.toast=Some(("请填写供应商名、Base URL 和至少一个模型".into(),4.0));return;}
+        match url::Url::parse(&p.base_url){Ok(parsed)if parsed.scheme()=="http"||parsed.scheme()=="https"=>{},_=>{self.toast=Some(("Base URL 必须是有效的 http/https 地址".into(),4.0));return;}}
+        if !p.proxy_url.is_empty(){match url::Url::parse(&p.proxy_url){Ok(parsed)if matches!(parsed.scheme(),"http"|"https"|"socks5"|"socks5h")=>{},_=>{self.toast=Some(("代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头".into(),4.0));return;}}}
+        if p.headers_json.trim().is_empty(){p.headers_json="{}".into();}
+        match serde_json::from_str::<Value>(&p.headers_json){Ok(Value::Object(_))=>{},_=>{self.toast=Some(("自定义 Header 必须是 JSON 对象".into(),4.0));return;}}
+        if self.config.providers.iter().enumerate().any(|(i,existing)|existing.name==p.name&&Some(i)!=self.edit_index){self.toast=Some(("供应商名称已存在，请使用唯一名称".into(),4.0));return;}
+        p.model_info.retain(|model,_|p.models.iter().any(|m|m==model));for(id,info)in &self.model_catalog{if p.models.iter().any(|m|m==id){p.model_info.entry(id.clone()).or_insert_with(||info.clone());}}
         let key_saved=if let Ok(entry)=keyring::Entry::new("llmrouter",&p.id){if p.api_key.is_empty(){let _=entry.delete_credential();true}else{entry.set_password(&p.api_key).is_ok()}}else{false};
         if let Some(i)=self.edit_index{if i<self.config.providers.len(){self.config.providers[i]=p;}}else{self.config.providers.push(p);}self.save();self.edit=false;if !key_saved{self.toast=Some(("系统凭据库不可用：本次运行可用，但 API Key 未持久保存".into(),6.0));}}
     fn test_provider(&mut self,p:Provider){let(tx,rx)=mpsc::channel();self.test_rx=Some(rx);self.test_status=format!("正在测试 {}…",p.name);thread::spawn(move||{let result=(||->Result<String,String>{let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|e.to_string())?;rt.block_on(async move{let client=build_client(&p);let url=model_list_url(&p);let req=protocol_headers(&p,client.get(url));let response=req.timeout(Duration::from_secs(15)).send().await.map_err(|e|e.to_string())?;if response.status().is_success(){Ok(format!("连接成功 · HTTP {}",response.status()))}else{let status=response.status();let body=response.text().await.unwrap_or_default();Err(format!("HTTP {status}: {}",body.chars().take(180).collect::<String>()))}})})();let _=tx.send(match result{Ok(s)=>s,Err(e)=>format!("测试失败：{e}")});});}
-    fn import_config(&mut self){match fs::read_to_string(&self.import_path).ok().and_then(|s|serde_json::from_str::<Config>(&s).ok()){Some(mut c)=>{c.local_api_key=self.config.local_api_key.clone();for p in &mut c.providers{if let Ok(e)=keyring::Entry::new("llmrouter",&p.id){if let Ok(k)=e.get_password(){p.api_key=k;}}}self.config=c;self.alias_text=self.config.model_aliases.iter().map(|(k,v)|format!("{} = {}",k,v.join(","))).collect::<Vec<_>>().join("\n");self.allow_text=self.config.allowed_models.join("\n");self.forward_text=self.config.forward_headers.join("\n");self.save();},None=>self.toast=Some(("导入失败：无法读取或解析 JSON 配置".into(),4.0))}}
+    fn import_config(&mut self){match fs::read_to_string(&self.import_path).ok().and_then(|s|serde_json::from_str::<Config>(&s).ok()){Some(mut c)=>{if let Err(message)=validate_config(&c){self.toast=Some((format!("导入失败：{message}"),5.0));return;}let mut ids=std::collections::HashSet::new();for p in &mut c.providers{if p.id.is_empty()||!ids.insert(p.id.clone()){p.id=uuid::Uuid::new_v4().to_string();ids.insert(p.id.clone());}}c.local_api_key=self.config.local_api_key.clone();for p in &mut c.providers{if let Ok(e)=keyring::Entry::new("llmrouter",&p.id){if let Ok(k)=e.get_password(){p.api_key=k;}}}self.config=c;self.alias_text=self.config.model_aliases.iter().map(|(k,v)|format!("{} = {}",k,v.join(","))).collect::<Vec<_>>().join("\n");self.allow_text=self.config.allowed_models.join("\n");self.forward_text=self.config.forward_headers.join("\n");self.save();},None=>self.toast=Some(("导入失败：无法读取或解析 JSON 配置".into(),4.0))}}
     fn export_config(&mut self){self.apply_aliases();let data=match serde_json::to_string_pretty(&self.config){Ok(s)=>s,Err(e)=>{self.toast=Some((format!("导出失败：{e}"),4.0));return;}};match fs::write(&self.export_path,data){Ok(())=>self.toast=Some(("已导出（不包含 API Key）".into(),3.0)),Err(e)=>self.toast=Some((format!("导出失败：{e}"),4.0))}}
     fn apply_aliases(&mut self){let mut aliases=BTreeMap::new();for line in self.alias_text.lines(){if let Some((name,list))=line.split_once('='){let name=name.trim();let targets:Vec<String>=list.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();if !name.is_empty()&&!targets.is_empty(){aliases.insert(name.to_string(),targets);}}}self.config.model_aliases=aliases;self.config.allowed_models=self.allow_text.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();self.config.forward_headers=self.forward_text.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_ascii_lowercase).collect();}
     fn export_csv(&mut self){let m=self.rt.block_on(async{self.metrics.read().await.clone()});let mut out=String::from("timestamp,requested_model,provider,model,status,latency_ms,input_tokens,output_tokens,cost_usd,attempt,detail\n");for e in m.events.iter().rev(){out.push_str(&format!("\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{},{},{},{:.8},{},\"{}\"\n",e.at.to_rfc3339(),csv(&e.requested_model),csv(&e.provider),csv(&e.model),csv(&e.status),e.latency_ms,e.input_tokens,e.output_tokens,e.cost_usd,e.attempt,csv(&e.detail)));}match fs::write(&self.export_path,out){Ok(_)=>self.toast=Some(("路由记录已导出 CSV".into(),3.0)),Err(e)=>self.toast=Some((format!("导出失败：{e}"),4.0))}}
@@ -229,21 +372,21 @@ impl App{
         let m=self.rt.block_on(async{self.metrics.read().await.clone()});
         ui.columns(4,|c|{metric(&mut c[0],"客户端请求",m.requests.to_string(),"持久化记录",BLUE);metric(&mut c[1],"成功请求",m.successful.to_string(),format!("成功率 {:.1}%",if m.requests==0{0.0}else{m.successful as f64*100.0/m.requests as f64}),GREEN);metric(&mut c[2],"Token 用量",(m.input_tokens+m.output_tokens).to_string(),format!("入 {} / 出 {}",m.input_tokens,m.output_tokens),ORANGE);metric(&mut c[3],"估算费用",format!("${:.6}",m.cost_usd),format!("{} 次回退 · {} 次上游失败",m.fallbacks,m.failed_attempts),Color32::from_rgb(190,145,255));});
         ui.add_space(14.0);ui.columns(2,|c|{
-            panel(&mut c[0],"本地服务","OpenAI-compatible · 仅本机访问",|ui|{ui.label(RichText::new(&self.status).color(if self.running{GREEN}else{MUTED}));ui.label(RichText::new(format!("http://127.0.0.1:{}/v1",self.config.listen_port)).monospace().color(BLUE));ui.label(RichText::new("/health  ·  /v1/models  ·  /v1/chat/completions").size(10.0).color(MUTED));if self.config.local_api_key.is_empty(){ui.label(RichText::new("本地 API Key 未启用（建议在设置中开启）").color(ORANGE));}});
-            panel(&mut c[1],"供应商健康","连续失败 3 次后冷却 30 秒",|ui|{for p in self.config.providers.iter().filter(|p|p.enabled){let state=self.circuit.lock().unwrap_or_else(|e|e.into_inner()).get(&p.name).map(|(n,t)|(*n,t.elapsed()<Duration::from_secs(30),30u64.saturating_sub(t.elapsed().as_secs()))).unwrap_or((0,false,0));ui.horizontal(|ui|{ui.label(RichText::new("●").color(if state.1{ORANGE}else if state.0>0{RED}else{GREEN}));ui.label(RichText::new(&p.name).color(TEXT));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(if state.1{format!("冷却 {} 秒",state.2)}else if state.0>0{format!("连续失败 {} 次",state.0)}else{format!("{} 模型 · 未熔断",p.models.len())}).size(10.0).color(MUTED));});});}});
+            panel(&mut c[0],"本地服务","OpenAI-compatible · 仅本机访问",|ui|{ui.label(RichText::new(&self.status).color(if self.running{GREEN}else{MUTED}));ui.label(RichText::new(format!("http://127.0.0.1:{}/v1",self.running_port.unwrap_or(self.config.listen_port))).monospace().color(BLUE));ui.label(RichText::new("/health  ·  /v1/models  ·  /v1/chat/completions").size(10.0).color(MUTED));if self.config.local_api_key.is_empty(){ui.label(RichText::new("本地 API Key 未启用（建议在设置中开启）").color(ORANGE));}});
+            panel(&mut c[1],"供应商健康","连续失败 3 次后冷却 30 秒",|ui|{for p in self.config.providers.iter().filter(|p|p.enabled){let(failures,remaining)=self.circuit.lock().unwrap_or_else(|e|e.into_inner()).get(&p.name).map(|(n,t)|(*n,if *n>=3&&t.elapsed()<Duration::from_secs(30){30u64.saturating_sub(t.elapsed().as_secs())}else{0})).unwrap_or((0,0));ui.horizontal(|ui|{ui.label(RichText::new("●").color(if remaining>0{ORANGE}else if failures>0{RED}else{GREEN}));ui.label(RichText::new(&p.name).color(TEXT));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(if remaining>0{format!("冷却 {} 秒",remaining)}else if failures>0{format!("连续失败 {} 次",failures)}else{format!("{} 模型 · 未熔断",p.models.len())}).size(10.0).color(MUTED));});});}});
         });
         ui.add_space(14.0);panel(ui,"最近路由","上游每次尝试均单独记录",|ui|{if m.events.is_empty(){ui.label(RichText::new("暂无请求记录。启动服务后发送请求即可查看路由过程。").color(MUTED));}else{ui.horizontal(|ui|{head(ui,"时间",90.0);head(ui,"请求模型",120.0);head(ui,"上游 / 模型",230.0);head(ui,"结果",125.0);head(ui,"耗时",65.0);});for e in m.events.iter().take(6){row(ui,e);}}});self.model_pool(ui,&m);
     }
     fn model_pool(&mut self,ui:&mut egui::Ui,metrics:&Metrics){
-        let mut rows=Vec::<(Provider,String)>::new();
-        for p in &self.config.providers{for model in &p.models{rows.push((p.clone(),model.clone()));}}
+        let mut rows=Vec::<(Provider,String,f64)>::new();
+        for p in &self.config.providers{for model in &p.models{let score=model_score(p,model,metrics,&self.config.routing_strategy);rows.push((p.clone(),model.clone(),score));}}
         let auto=self.config.auto_sort_models;
         let current=if auto{self.config.routing_strategy.clone()}else{"manual".to_owned()};
         let mut selection=current.clone();
         let order=model_order_keys(&self.config);
-        if auto{rows.sort_by(|a,b|model_tier(&a.0,&a.1).cmp(&model_tier(&b.0,&b.1)).then_with(||model_score(&b.0,&b.1,metrics,&self.config.routing_strategy).partial_cmp(&model_score(&a.0,&a.1,metrics,&self.config.routing_strategy)).unwrap_or(std::cmp::Ordering::Equal)).then_with(||model_key(&a.0,&a.1).cmp(&model_key(&b.0,&b.1))));}
+        if auto{rows.sort_by(|a,b|model_tier(&a.0,&a.1).cmp(&model_tier(&b.0,&b.1)).then_with(||b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)).then_with(||model_key(&a.0,&a.1).cmp(&model_key(&b.0,&b.1))));}
         else{rows.sort_by(|a,b|model_tier(&a.0,&a.1).cmp(&model_tier(&b.0,&b.1)).then_with(||order.iter().position(|k|k==&model_key(&a.0,&a.1)).unwrap_or(usize::MAX).cmp(&order.iter().position(|k|k==&model_key(&b.0,&b.1)).unwrap_or(usize::MAX))));}
-        let displayed_order=rows.iter().map(|(p,m)|model_key(p,m)).collect::<Vec<_>>();
+        let displayed_order=rows.iter().map(|(p,m,_)|model_key(p,m)).collect::<Vec<_>>();
         let mut move_item:Option<(String,isize)>=None;
         panel(ui,"模型池综合视图",&format!("{} 个模型 · 首选层→经济层→免费兜底层；层内按策略排序",rows.len()),|ui|{
             ui.horizontal(|ui|{
@@ -262,7 +405,7 @@ impl App{
             if rows.is_empty(){ui.label(RichText::new("模型池为空；添加供应商并获取模型列表，或手动填写模型 ID。 ").color(MUTED));}
             else{
                 ui.horizontal_wrapped(|ui|{head(ui,"供应商 / 模型",235.0);head(ui,"回退层",75.0);head(ui,"健康度 / 样本",105.0);head(ui,"平均延迟",85.0);head(ui,"上下文",70.0);head(ui,"能力",115.0);head(ui,"输入 / 输出价格",120.0);head(ui,"额度剩余",100.0);head(ui,"得分",50.0);});ui.separator();
-                for(i,(p,model))in rows.iter().enumerate(){
+                for(i,(p,model,score))in rows.iter().enumerate(){
                     let info=p.model_info.get(model).cloned().unwrap_or_default();
                     let stats=model_stats(p,model,metrics);
                     let health=stats.map(|(rate,_,n)|format!("{:.0}% / {}",rate*100.0,n)).unwrap_or_else(||"暂无数据".into());
@@ -270,7 +413,6 @@ impl App{
                     let context=info.context_length.map(|n|format!("{}k",n/1000)).unwrap_or_else(||"未知".into());
                     let price=model_price_text(p,&info);
                     let quota=quota_display(p,model,metrics);let tier=model_tier(p,model);
-                    let score=model_score(p,model,metrics,&self.config.routing_strategy);
                     ui.horizontal_wrapped(|ui|{
                         ui.label(RichText::new(format!("{} / {}{}",p.name,model,if !p.enabled{"（停用）"}else{""})).color(if p.enabled{TEXT}else{MUTED}));
                         ui.label(tier_label(tier));ui.label(RichText::new(health).color(if stats.map(|x|x.0>=0.8).unwrap_or(false){GREEN}else{ORANGE}));
@@ -306,11 +448,11 @@ impl App{
     fn activity(&mut self,ui:&mut egui::Ui){
         ui.horizontal(|ui|{ui.vertical(|ui|{ui.label(RichText::new("路由记录").size(23.0).strong().color(TEXT));ui.label(RichText::new("JSONL 持久化日志 · 按供应商、模型或状态过滤").size(11.0).color(MUTED));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.text_edit_singleline(&mut self.filter);ui.label("⌕");});});ui.add_space(10.0);
         ui.horizontal(|ui|{ui.label("导出路径");ui.text_edit_singleline(&mut self.export_path);if ui.button("导出 CSV").clicked(){self.export_csv();}});
-        let m=self.rt.block_on(async{self.metrics.read().await.clone()});panel(ui,"事件时间线",&format!("{} 条保留记录",m.events.len()),|ui|{ui.horizontal(|ui|{head(ui,"时间",95.0);head(ui,"请求",110.0);head(ui,"实际路由",230.0);head(ui,"状态",130.0);head(ui,"耗时",65.0);head(ui,"Token",70.0);});ui.separator();for e in m.events.iter().filter(|e|self.filter.is_empty()||e.provider.to_lowercase().contains(&self.filter.to_lowercase())||e.model.to_lowercase().contains(&self.filter.to_lowercase())||e.status.contains(&self.filter)){row(ui,e);}});ui.add_space(8.0);ui.label(RichText::new(format!("统计日志：{}。Token 用量取上游 usage；估算费用按供应商设置单价计算。",self.config.log_file)).size(10.0).color(MUTED));
+        let m=self.rt.block_on(async{self.metrics.read().await.clone()});panel(ui,"事件时间线",&format!("{} 条保留记录",m.events.len()),|ui|{ui.horizontal(|ui|{head(ui,"时间",95.0);head(ui,"请求",110.0);head(ui,"实际路由",230.0);head(ui,"状态",130.0);head(ui,"耗时",65.0);head(ui,"Token",70.0);});ui.separator();let needle=self.filter.to_lowercase();for e in m.events.iter().filter(|e|needle.is_empty()||e.provider.to_lowercase().contains(&needle)||e.model.to_lowercase().contains(&needle)||e.requested_model.to_lowercase().contains(&needle)||e.status.to_lowercase().contains(&needle)){row(ui,e);}});ui.add_space(8.0);ui.label(RichText::new(format!("统计日志：{}。Token 用量取上游 usage；估算费用按供应商设置单价计算。",self.config.log_file)).size(10.0).color(MUTED));
     }
     fn settings(&mut self,ui:&mut egui::Ui){
         ui.label(RichText::new("安全与设置").size(23.0).strong().color(TEXT));ui.label(RichText::new("路由策略、请求保护、数据导入导出与费用参数").size(11.0).color(MUTED));ui.add_space(12.0);
-        panel(ui,"网关安全与限制","留空本地 Key 表示关闭客户端鉴权",|ui|{ui.label("本地客户端 API Key");ui.add(egui::TextEdit::singleline(&mut self.config.local_api_key).password(true).hint_text("调用方需使用 Authorization: Bearer <key>"));ui.horizontal_wrapped(|ui|{ui.label("超时秒");ui.add(egui::DragValue::new(&mut self.config.timeout_secs).clamp_range(1..=600));ui.label("重试次数/上游");ui.add(egui::DragValue::new(&mut self.config.max_retries).clamp_range(0..=5));ui.label("最大并发");ui.add(egui::DragValue::new(&mut self.config.max_concurrent).clamp_range(1..=1024));});ui.horizontal_wrapped(|ui|{ui.label("最大请求体字节");ui.add(egui::DragValue::new(&mut self.config.max_body_bytes).clamp_range(1024..=32*1024*1024));ui.label("每分钟请求数 (0=不限)");ui.add(egui::DragValue::new(&mut self.config.rpm_limit).clamp_range(0..=100000));});ui.checkbox(&mut self.config.start_service_on_launch,"启动桌面应用时自动启动本地服务");ui.checkbox(&mut self.config.start_at_login,"登录操作系统时自动启动应用（最小化到托盘）");ui.add_enabled_ui(self.tray.is_some(),|ui|{ui.checkbox(&mut self.config.minimize_to_tray,"关闭窗口时隐藏到系统托盘而不是退出");});if self.tray.is_none(){ui.label(RichText::new("系统托盘初始化失败；关闭窗口将显示退出确认。").size(10.0).color(ORANGE));}});
+        panel(ui,"网关安全与限制","留空本地 Key 表示关闭客户端鉴权",|ui|{ui.label("本地客户端 API Key");ui.add(egui::TextEdit::singleline(&mut self.config.local_api_key).password(true).hint_text("调用方需使用 Authorization: Bearer <key>"));ui.horizontal_wrapped(|ui|{ui.label("监听端口");ui.add(egui::DragValue::new(&mut self.config.listen_port).clamp_range(1024..=65535));ui.label("超时秒");ui.add(egui::DragValue::new(&mut self.config.timeout_secs).clamp_range(1..=600));ui.label("重试次数/上游");ui.add(egui::DragValue::new(&mut self.config.max_retries).clamp_range(0..=5));ui.label("最大并发");ui.add(egui::DragValue::new(&mut self.config.max_concurrent).clamp_range(1..=1024));});ui.horizontal_wrapped(|ui|{ui.label("最大请求体字节");ui.add(egui::DragValue::new(&mut self.config.max_body_bytes).clamp_range(1024..=32*1024*1024));ui.label("每分钟请求数 (0=不限)");ui.add(egui::DragValue::new(&mut self.config.rpm_limit).clamp_range(0..=100000));});ui.checkbox(&mut self.config.start_service_on_launch,"启动桌面应用时自动启动本地服务");ui.checkbox(&mut self.config.start_at_login,"登录操作系统时自动启动应用（最小化到托盘）");ui.add_enabled_ui(self.tray.is_some(),|ui|{ui.checkbox(&mut self.config.minimize_to_tray,"关闭窗口时隐藏到系统托盘而不是退出");});if self.tray.is_none(){ui.label(RichText::new("系统托盘初始化失败；关闭窗口将显示退出确认。").size(10.0).color(ORANGE));}});
         ui.add_space(10.0);panel(ui,"模型别名与白名单","别名格式：公开名 = Provider/model, Provider2/model2；目标按顺序回退",|ui|{ui.label("模型别名");ui.add(egui::TextEdit::multiline(&mut self.alias_text).desired_rows(4).desired_width(f32::INFINITY).hint_text("chat-balanced = OpenAI/gpt-4o-mini, Backup/deepseek-chat"));ui.label("允许调用的公开模型（每行一个，留空表示不限制；启用白名单后需显式加入 auto）");ui.add(egui::TextEdit::multiline(&mut self.allow_text).desired_rows(3).desired_width(f32::INFINITY));ui.label("允许转发的客户端 Header 名称（每行一个，默认不转发）");ui.add(egui::TextEdit::multiline(&mut self.forward_text).desired_rows(2).desired_width(f32::INFINITY).hint_text("x-trace-id"));});
         ui.add_space(10.0);panel(ui,"数据与费用","API Key 不会写入导出的 JSON；系统凭据库可用时用于保存上游 Key",|ui|{ui.label(format!("配置文件：{}",cfg_path().display()));ui.horizontal_wrapped(|ui|{ui.label("JSONL 日志文件");ui.text_edit_singleline(&mut self.config.log_file);});ui.checkbox(&mut self.config.cost_enabled,"启用费用估算");ui.checkbox(&mut self.config.compact_json_tool_results,"无损精简合法 JSON 工具结果（仅移除格式空白）");ui.horizontal_wrapped(|ui|{ui.label("配置文件路径");ui.text_edit_singleline(&mut self.export_path);if ui.button("导出配置（脱敏）").clicked(){self.export_config();}});ui.horizontal_wrapped(|ui|{ui.label("导入路径");ui.text_edit_singleline(&mut self.import_path);if ui.button("导入配置").clicked(){self.import_config();}});});
         ui.add_space(10.0);ui.horizontal_wrapped(|ui|{if ui.button("保存并应用设置").clicked(){self.apply_aliases();self.save();}ui.label(RichText::new("对外提供 OpenAI-compatible API；上游支持 OpenAI-compatible、Anthropic Messages 与 Gemini。").size(10.0).color(MUTED));});
@@ -319,6 +461,238 @@ impl App{
 }
 fn head(ui:&mut egui::Ui,text:&str,w:f32){ui.add_sized([w,20.0],egui::Label::new(RichText::new(text).size(10.0).color(MUTED)));}
 fn row(ui:&mut egui::Ui,e:&RouteEvent){ui.horizontal(|ui|{ui.add_sized([95.0,21.0],egui::Label::new(RichText::new(e.at.with_timezone(&Local).format("%m-%d %H:%M:%S").to_string()).size(10.0).monospace().color(MUTED)));ui.add_sized([110.0,21.0],egui::Label::new(RichText::new(&e.requested_model).size(10.0).color(TEXT)));ui.add_sized([230.0,21.0],egui::Label::new(RichText::new(format!("{} / {}",e.provider,e.model)).size(10.0).color(BLUE)));ui.add_sized([130.0,21.0],egui::Label::new(RichText::new(&e.status).size(10.0).color(if e.success{GREEN}else{ORANGE})));ui.add_sized([65.0,21.0],egui::Label::new(RichText::new(format!("{}ms",e.latency_ms)).size(10.0).color(MUTED)));ui.add_sized([65.0,21.0],egui::Label::new(RichText::new(e.tokens.to_string()).size(10.0).color(MUTED)));});}
-fn pill(ui:&mut egui::Ui,s:&str){let mut chars=s.chars();let mut label=chars.by_ref().take(28).collect::<String>();if chars.next().is_some(){label.push('…');}let response=egui::Frame::none().fill(Color32::from_rgb(31,43,61)).rounding(egui::Rounding::same(5.0)).inner_margin(egui::Margin::symmetric(7.0,4.0)).show(ui,|ui|{ui.label(RichText::new(label).size(10.0).color(BLUE).monospace());});response.response.on_hover_text(s);}
 fn configure_fonts(ctx:&egui::Context){let mut candidates=Vec::<PathBuf>::new();#[cfg(target_os="windows")] {let root=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from(r"C:\Windows"));for name in ["msyh.ttc","msyh.ttf","simhei.ttf","simsun.ttc","simsun.ttf"]{candidates.push(root.join("Fonts").join(name));}}#[cfg(target_os="macos")] {for name in ["/System/Library/Fonts/PingFang.ttc","/System/Library/Fonts/STHeiti Light.ttc"]{candidates.push(PathBuf::from(name));}}#[cfg(target_os="linux")] {for name in ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"]{candidates.push(PathBuf::from(name));}}if let Some(path)=candidates.iter().find(|path|path.is_file()){if let Ok(data)=fs::read(path){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("cjk-fallback".to_owned(),egui::FontData::from_owned(data));for family in [egui::FontFamily::Proportional,egui::FontFamily::Monospace]{fonts.families.entry(family).or_default().push("cjk-fallback".to_owned());}ctx.set_fonts(fonts);}}}
 fn main()->eframe::Result<()>{let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1180.0,800.0]).with_min_inner_size([900.0,620.0]).with_title("LLM Router · 智能模型路由"),..Default::default()};eframe::run_native("LLM Router",options,Box::new(|cc|{configure_fonts(&cc.egui_ctx);Box::new(App::new(cc.egui_ctx.clone()))}))}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+
+    fn temp_log()->String{std::env::temp_dir().join(format!("llmrouter-test-{}.jsonl",uuid::Uuid::new_v4())).to_string_lossy().into_owned()}
+    fn provider(name:&str,base_url:&str,models:&[&str],protocol:&str)->Provider{Provider{name:name.into(),base_url:base_url.into(),models:models.iter().map(|m|m.to_string()).collect(),protocol:protocol.into(),chat_path:if protocol=="Anthropic"{"/v1/messages".into()}else{"/chat/completions".into()},api_key:"upstream-key".into(),..Provider::default()}}
+    fn config_with(providers:Vec<Provider>)->Config{Config{providers,log_file:temp_log(),max_retries:0,auto_sort_models:false,model_pool_order:Vec::new(),..Config::default()}}
+    fn first_data_value(bytes:&[u8])->Value{let text=std::str::from_utf8(bytes).unwrap();let line=text.lines().find(|line|line.starts_with("data: {")).expect("data line");serde_json::from_str(line.trim_start_matches("data: ")).unwrap()}
+
+    async fn spawn(router:Router)->String{let listener=tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();let addr=listener.local_addr().unwrap();tokio::spawn(async move{let _=axum::serve(listener,router).await;});format!("http://{addr}")}
+    async fn spawn_app(config:Config)->(String,Shared){let listener=tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();let port=listener.local_addr().unwrap().port();let shared=Shared{config:Arc::new(AsyncRwLock::new(config)),metrics:Arc::new(AsyncRwLock::new(Metrics::default())),active:Arc::new(AtomicUsize::new(0)),request_times:Arc::new(Mutex::new(VecDeque::new())),circuit:Arc::new(Mutex::new(HashMap::new())),clients:Arc::new(Mutex::new(HashMap::new())),port};let app=app_router(shared.clone());tokio::spawn(async move{let _=axum::serve(listener,app).await;});(format!("http://127.0.0.1:{port}"),shared)}
+    async fn dead_url()->String{let listener=tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();let addr=listener.local_addr().unwrap();drop(listener);format!("http://{addr}")}
+
+    async fn mock_chat(headers:HeaderMap,Json(body):Json<Value>)->Response{
+        if headers.get(header::AUTHORIZATION).and_then(|value|value.to_str().ok())!=Some("Bearer upstream-key"){return api_response(StatusCode::UNAUTHORIZED,json!({"error":{"message":"missing upstream key"}}));}
+        let model=body.get("model").and_then(Value::as_str).unwrap_or("unknown");
+        if body.get("stream").and_then(Value::as_bool).unwrap_or(false){
+            let sse="data: {\"id\":\"mock\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"mock\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\n";
+            return Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE,"text/event-stream").body(Body::from(sse.to_string())).unwrap();
+        }
+        api_response(StatusCode::OK,json!({"id":"mock","object":"chat.completion","created":0,"model":model,"choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}))
+    }
+    async fn mock_anthropic()->Json<Value>{Json(json!({"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[{"type":"text","text":"hi"},{"type":"tool_use","id":"tu_1","name":"lookup","input":{"a":1}}],"stop_reason":"tool_use","usage":{"input_tokens":5,"cache_read_input_tokens":2,"output_tokens":7}}))}
+    fn mock_upstream()->Router{Router::new().route("/chat/completions",post(mock_chat)).route("/v1/messages",post(mock_anthropic))}
+
+    #[tokio::test]
+    async fn rejects_invalid_json_and_non_object_bodies(){
+        let upstream=spawn(mock_upstream()).await;
+        let (base,_)=spawn_app(config_with(vec![provider("Mock",&upstream,&["mock-model"],"OpenAI-compatible")])).await;
+        let client=reqwest::Client::new();
+        for body in ["not json","[]","\"text\""]{
+            let response=client.post(format!("{base}/v1/chat/completions")).header("Content-Type","application/json").body(body).send().await.unwrap();
+            assert_eq!(response.status(),StatusCode::BAD_REQUEST,"body: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn requires_local_api_key_when_configured(){
+        let upstream=spawn(mock_upstream()).await;
+        let mut config=config_with(vec![provider("Mock",&upstream,&["mock-model"],"OpenAI-compatible")]);config.local_api_key="secret".into();
+        let (base,_)=spawn_app(config).await;
+        let client=reqwest::Client::new();let body=json!({"model":"mock-model","messages":[{"role":"user","content":"hi"}]});
+        let url=format!("{base}/v1/chat/completions");
+        assert_eq!(client.post(&url).json(&body).send().await.unwrap().status(),StatusCode::UNAUTHORIZED);
+        assert_eq!(client.post(&url).bearer_auth("secret").json(&body).send().await.unwrap().status(),StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn enforces_configured_body_limit(){
+        let upstream=spawn(mock_upstream()).await;
+        let mut config=config_with(vec![provider("Mock",&upstream,&["mock-model"],"OpenAI-compatible")]);config.max_body_bytes=16;
+        let (base,_)=spawn_app(config).await;
+        let body=json!({"model":"mock-model","messages":[{"role":"user","content":"a longer request body"}]});
+        let response=reqwest::Client::new().post(format!("{base}/v1/chat/completions")).json(&body).send().await.unwrap();
+        assert_eq!(response.status(),StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn fails_over_to_next_provider(){
+        let upstream=spawn(mock_upstream()).await;
+        let dead=dead_url().await;
+        let config=config_with(vec![provider("Dead",&dead,&["dead-model"],"OpenAI-compatible"),provider("Mock",&upstream,&["mock-model"],"OpenAI-compatible")]);
+        let (base,shared)=spawn_app(config).await;
+        let response=reqwest::Client::new().post(format!("{base}/v1/chat/completions")).json(&json!({"model":"auto","messages":[{"role":"user","content":"hi"}]})).send().await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(response.headers().get("x-routed-via").and_then(|value|value.to_str().ok()),Some("Mock/mock-model"));
+        let metrics=shared.metrics.read().await;assert!(metrics.successful>=1);assert!(metrics.failed_attempts>=1);assert!(metrics.fallbacks>=1);
+    }
+
+    #[tokio::test]
+    async fn alias_target_with_slash_resolves_without_provider_prefix(){
+        let upstream=spawn(mock_upstream()).await;
+        let mut config=config_with(vec![provider("Mock",&upstream,&["org/model:free"],"OpenAI-compatible")]);
+        config.model_aliases.insert("fast".into(),vec!["org/model:free".into(),"Mock/org/model:free".into()]);
+        let (base,_)=spawn_app(config).await;
+        let response=reqwest::Client::new().post(format!("{base}/v1/chat/completions")).json(&json!({"model":"fast","messages":[{"role":"user","content":"hi"}]})).send().await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap()["model"],"org/model:free");
+    }
+
+    #[tokio::test]
+    async fn normalizes_anthropic_response_and_usage(){
+        let upstream=spawn(mock_upstream()).await;
+        let mut config=config_with(vec![provider("Anthropic Mock",&upstream,&["claude-test"],"Anthropic")]);config.local_api_key=String::new();
+        let (base,_)=spawn_app(config).await;
+        let response=reqwest::Client::new().post(format!("{base}/v1/chat/completions")).json(&json!({"model":"claude-test","messages":[{"role":"user","content":"hi"}]})).send().await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        let value:Value=response.json().await.unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"],"hi");
+        assert_eq!(value["choices"][0]["message"]["tool_calls"][0]["id"],"tu_1");
+        assert_eq!(value["choices"][0]["finish_reason"],"tool_calls");
+        assert_eq!(value["usage"]["prompt_tokens"],7);
+        assert_eq!(value["usage"]["completion_tokens"],7);
+        assert_eq!(value["usage"]["total_tokens"],14);
+    }
+
+    #[tokio::test]
+    async fn streams_openai_compatible_and_appends_done(){
+        let upstream=spawn(mock_upstream()).await;
+        let (base,shared)=spawn_app(config_with(vec![provider("Mock",&upstream,&["mock-model"],"OpenAI-compatible")])).await;
+        let response=reqwest::Client::new().post(format!("{base}/v1/chat/completions")).json(&json!({"model":"mock-model","messages":[{"role":"user","content":"hi"}],"stream":true})).send().await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(response.headers().get("x-routed-via").and_then(|value|value.to_str().ok()),Some("Mock/mock-model"));
+        let text=response.text().await.unwrap();
+        assert!(text.contains("\"content\":\"hello\""),"{text}");
+        assert!(text.trim_end().ends_with("data: [DONE]"),"{text}");
+        let metrics=shared.metrics.read().await;assert_eq!(metrics.successful,1);assert_eq!(metrics.input_tokens,2);assert_eq!(metrics.output_tokens,3);
+    }
+
+    #[test]
+    fn anthropic_payload_merges_tool_results_and_maps_stop(){
+        let p=provider("A","http://127.0.0.1:1",&["claude"],"Anthropic");
+        let input=json!({"model":"claude","messages":[
+            {"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{\"x\":1}"}},{"id":"b","type":"function","function":{"name":"g","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"a","content":"one"},
+            {"role":"tool","tool_call_id":"b","content":"two"},
+            {"role":"user","content":"continue"}
+        ],"stop":"END","max_completion_tokens":256});
+        let out=protocol_payload(&p,"claude",&input);
+        let messages=out["messages"].as_array().unwrap();
+        assert_eq!(messages.len(),2);
+        assert_eq!(messages[0]["content"].as_array().unwrap().len(),2);
+        assert_eq!(messages[1]["content"].as_array().unwrap().len(),3);
+        assert_eq!(out["stop_sequences"],json!(["END"]));
+        assert_eq!(out["max_tokens"],256);
+    }
+
+    #[test]
+    fn anthropic_tool_choice_none_omits_tools(){
+        let p=provider("A","http://127.0.0.1:1",&["claude"],"Anthropic");
+        let input=json!({"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"none"});
+        let out=protocol_payload(&p,"claude",&input);
+        assert!(out.get("tools").is_none());
+        assert!(out.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn gemini_payload_converts_tool_results_and_defaults_tools(){
+        let p=provider("G","http://127.0.0.1:1",&["gemini"],"Gemini");
+        let input=json!({"messages":[
+            {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"q\":1}"}}]},
+            {"role":"tool","tool_call_id":"c1","content":"{\"ok\":true}"},
+            {"role":"user","content":[{"type":"text","text":"next"}]}
+        ],"max_completion_tokens":64,"stop":"END","tools":[{"type":"function","function":{"name":"f"}}]});
+        let out=protocol_payload(&p,"gemini",&input);
+        let contents=out["contents"].as_array().unwrap();
+        assert_eq!(contents.len(),2);
+        let parts=contents[1]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(),2);
+        assert_eq!(parts[0]["functionResponse"]["response"],json!({"ok":true}));
+        assert_eq!(parts[1]["text"],"next");
+        assert_eq!(out["generationConfig"]["maxOutputTokens"],64);
+        assert_eq!(out["generationConfig"]["stopSequences"],json!(["END"]));
+        assert_eq!(out["tools"][0]["functionDeclarations"][0]["parameters"]["type"],"object");
+    }
+
+    #[test]
+    fn anthropic_stream_reindexes_tool_calls_and_counts_cache_tokens(){
+        let mut state=StreamState::default();
+        let call=|payload:&str|format!("data: {payload}\n");
+        openai_stream_line("Anthropic",call(r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":2,"output_tokens":1}}}"#).as_bytes(),"id","claude",&mut state);
+        assert_eq!(state.input_tokens,7);
+        openai_stream_line("Anthropic",call(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#).as_bytes(),"id","claude",&mut state);
+        let out=openai_stream_line("Anthropic",call(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#).as_bytes(),"id","claude",&mut state);
+        assert_eq!(first_data_value(&out)["choices"][0]["delta"]["content"],"hi");
+        let out=openai_stream_line("Anthropic",call(r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"lookup"}}"#).as_bytes(),"id","claude",&mut state);
+        assert_eq!(first_data_value(&out)["choices"][0]["delta"]["tool_calls"][0]["index"],0);
+        let out=openai_stream_line("Anthropic",call(r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}"#).as_bytes(),"id","claude",&mut state);
+        let delta=first_data_value(&out);
+        assert_eq!(delta["choices"][0]["delta"]["tool_calls"][0]["index"],0);
+        assert_eq!(delta["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],"{\"a\":1}");
+        let out=openai_stream_line("Anthropic",call(r#"{"type":"message_stop"}"#).as_bytes(),"id","claude",&mut state);
+        assert_eq!(out,b"data: [DONE]\n\n");
+        assert!(state.done);
+    }
+
+    #[test]
+    fn finish_reason_mapping_covers_anthropic_and_gemini(){
+        assert_eq!(openai_finish_reason("end_turn"),"stop");
+        assert_eq!(openai_finish_reason("stop_sequence"),"stop");
+        assert_eq!(openai_finish_reason("max_tokens"),"length");
+        assert_eq!(openai_finish_reason("tool_use"),"tool_calls");
+        assert_eq!(openai_finish_reason("MAX_TOKENS"),"length");
+        assert_eq!(openai_finish_reason("SAFETY"),"content_filter");
+        assert_eq!(openai_finish_reason("STOP"),"stop");
+        assert_eq!(openai_finish_reason("refusal"),"content_filter");
+    }
+
+    #[test]
+    fn alias_candidates_prefers_explicit_provider_prefix(){
+        let mut config=config_with(vec![provider("Mock","http://127.0.0.1:1",&["org/model"],"OpenAI-compatible")]);
+        config.providers.push(provider("Other","http://127.0.0.1:1",&["org/model"],"OpenAI-compatible"));
+        let exact=alias_candidates(&config,"Mock/org/model");
+        assert_eq!(exact.len(),1);assert_eq!(exact[0].0.name,"Mock");
+        let slash_only=alias_candidates(&config,"org/model");
+        assert_eq!(slash_only.len(),2);
+    }
+
+    #[test]
+    fn circuit_breaker_trips_on_upstream_rejections(){
+        assert!(trips_circuit("上游拒绝"));
+        assert!(trips_circuit("连接失败 · 重试"));
+        assert!(trips_circuit("读取响应失败"));
+        assert!(!trips_circuit("请求失败"));
+    }
+
+    #[test]
+    fn provider_cools_only_after_three_consecutive_failures(){
+        let circuit=Arc::new(Mutex::new(HashMap::new()));
+        circuit.lock().unwrap().insert("A".into(),(1,Instant::now()));
+        assert!(!provider_cooling(&circuit,"A"));
+        circuit.lock().unwrap().insert("A".into(),(3,Instant::now()));
+        assert!(provider_cooling(&circuit,"A"));
+        circuit.lock().unwrap().insert("A".into(),(3,Instant::now()-Duration::from_secs(31)));
+        assert!(!provider_cooling(&circuit,"A"));
+        assert!(!provider_cooling(&circuit,"missing"));
+    }
+
+    #[test]
+    fn validate_config_rejects_bad_imports(){
+        let mut config=config_with(vec![provider("A","http://example.test",&["m"],"OpenAI-compatible")]);
+        assert!(validate_config(&config).is_ok());
+        config.providers[0].base_url="ftp://example.test".into();
+        assert!(validate_config(&config).is_err());
+        config.providers[0].base_url="http://example.test".into();
+        config.providers.push(provider("A","http://example.test",&["m"],"OpenAI-compatible"));
+        assert!(validate_config(&config).is_err());
+        config.providers.pop();
+        config.listen_port=80;
+        assert!(validate_config(&config).is_err());
+    }
+}
