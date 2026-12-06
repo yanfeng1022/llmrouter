@@ -4,7 +4,34 @@ use axum::{body::Body,extract::{DefaultBodyLimit,State},http::{header,HeaderMap,
 use chrono::{DateTime,Datelike,Local,Utc};
 use eframe::egui;use egui::{Color32,RichText,Stroke,Vec2};use futures_util::StreamExt;use reqwest::Client;use serde::{Deserialize,Serialize};use serde_json::{json,Value};use tokio::sync::RwLock as AsyncRwLock;
 const BG:Color32=Color32::from_rgb(12,17,27);const PANEL:Color32=Color32::from_rgb(20,27,40);const PANEL_ALT:Color32=Color32::from_rgb(25,34,49);const LINE:Color32=Color32::from_rgb(42,54,73);const TEXT:Color32=Color32::from_rgb(231,237,246);const MUTED:Color32=Color32::from_rgb(133,149,170);const GREEN:Color32=Color32::from_rgb(61,215,157);const BLUE:Color32=Color32::from_rgb(111,164,255);const ORANGE:Color32=Color32::from_rgb(247,177,91);const RED:Color32=Color32::from_rgb(248,112,120);
-#[derive(Clone,Serialize,Deserialize,Default)]#[serde(default)]struct ModelInfo{context_length:Option<u64>,input_price_per_million:Option<f64>,output_price_per_million:Option<f64>,capabilities:Vec<String>,remaining_quota:Option<f64>,free:bool}
+#[derive(Clone,Serialize,Deserialize,Default)]#[serde(default)]struct ModelInfo{context_length:Option<u64>,input_price_per_million:Option<f64>,output_price_per_million:Option<f64>,capabilities:Vec<String>,remaining_quota:Option<f64>,free:bool,source:String}
+fn model_info_meaningful(info:&ModelInfo)->bool{info.context_length.is_some()||info.input_price_per_million.is_some()||info.output_price_per_million.is_some()||info.capabilities.iter().any(|cap|cap!="文本")||info.capabilities.len()>1||info.remaining_quota.is_some()||info.free}
+fn model_info_needs_enrichment(info:&ModelInfo)->bool{info.context_length.is_none()||(!info.free&&(info.input_price_per_million.is_none()||info.output_price_per_million.is_none()))||info.capabilities.is_empty()||(info.capabilities.len()==1&&info.capabilities[0]=="文本"&&info.source!="ai"&&info.source!="mixed")}
+fn merge_model_info(target:&mut ModelInfo,update:&ModelInfo)->bool{
+ let had_provider=target.source=="provider"||target.source=="mixed"||(target.source.is_empty()&&model_info_meaningful(target));
+ let mut changed=false;
+ if target.context_length.is_none()&&update.context_length.is_some(){target.context_length=update.context_length;changed=true;}
+ if target.input_price_per_million.is_none()&&update.input_price_per_million.is_some(){target.input_price_per_million=update.input_price_per_million;changed=true;}
+ if target.output_price_per_million.is_none()&&update.output_price_per_million.is_some(){target.output_price_per_million=update.output_price_per_million;changed=true;}
+ let weak_caps=target.capabilities.is_empty()||(target.capabilities.len()==1&&target.capabilities[0]=="文本"&&target.source!="ai"&&target.source!="mixed");
+ if weak_caps&&!update.capabilities.is_empty(){target.capabilities=update.capabilities.clone();changed=true;}
+ if !target.free&&target.input_price_per_million==Some(0.0)&&target.output_price_per_million==Some(0.0){target.free=true;changed=true;}
+ if changed{target.source=if had_provider{"mixed".into()}else{"ai".into()};}
+ changed
+}
+fn merge_provider_info(target:&mut ModelInfo,update:&ModelInfo)->bool{
+ if !model_info_meaningful(update){return false;}
+ let had_ai=target.source=="ai"||target.source=="mixed";
+ let mut changed=false;
+ if update.context_length.is_some(){target.context_length=update.context_length;changed=true;}
+ if update.input_price_per_million.is_some(){target.input_price_per_million=update.input_price_per_million;changed=true;}
+ if update.output_price_per_million.is_some(){target.output_price_per_million=update.output_price_per_million;changed=true;}
+ if update.remaining_quota.is_some(){target.remaining_quota=update.remaining_quota;changed=true;}
+ if !update.capabilities.is_empty(){let weak=update.capabilities.len()==1&&update.capabilities[0]=="文本";if !weak||target.capabilities.is_empty(){target.capabilities=update.capabilities.clone();changed=true;}}
+ if update.free&&!target.free{target.free=true;changed=true;}
+ if changed{target.source=if had_ai{"mixed".into()}else{"provider".into()};}
+ changed
+}
 #[derive(Clone,Serialize,Deserialize)]#[serde(default)]struct Provider{id:String,name:String,base_url:String,#[serde(skip)]api_key:String,models:Vec<String>,model_info:BTreeMap<String,ModelInfo>,enabled:bool,fallback_tier:String,monthly_token_quota:u64,protocol:String,chat_path:String,headers_json:String,auth_header:String,auth_prefix:String,proxy_url:String,input_price_per_million:f64,output_price_per_million:f64}
 impl Default for Provider{fn default()->Self{Self{id:uuid::Uuid::new_v4().to_string(),name:String::new(),base_url:"https://api.openai.com/v1".into(),api_key:String::new(),models:vec![],model_info:BTreeMap::new(),enabled:true,fallback_tier:"primary".into(),monthly_token_quota:0,protocol:"OpenAI-compatible".into(),chat_path:"/chat/completions".into(),headers_json:"{}".into(),auth_header:"Authorization".into(),auth_prefix:"Bearer".into(),proxy_url:String::new(),input_price_per_million:0.0,output_price_per_million:0.0}}}
 fn builtin_providers()->Vec<Provider>{[
@@ -102,13 +129,27 @@ fn provider_monthly_tokens(p:&Provider,metrics:&Metrics)->u64{metrics.monthly_to
 fn quota_display(p:&Provider,model:&str,metrics:&Metrics)->String{if let Some(left)=p.model_info.get(model).and_then(|i|i.remaining_quota){return format!("{left:.2} 可用");}if p.monthly_token_quota==0{return "未知".into();}let used=provider_monthly_tokens(p,metrics);let left=p.monthly_token_quota.saturating_sub(used);format!("{} / {} tok",left,p.monthly_token_quota)}
 fn number(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str().and_then(|s|s.parse::<f64>().ok())).filter(|n|n.is_finite())}
 fn first_number(v:&Value,paths:&[&str])->Option<f64>{paths.iter().find_map(|path|v.pointer(path).and_then(number))}
-fn parse_model_catalog(v:&Value)->Vec<(String,ModelInfo)>{let items=v.get("data").or_else(||v.get("models")).and_then(Value::as_array);let mut out=Vec::new();if let Some(items)=items{for item in items{let raw=item.get("id").or_else(||item.get("name")).or_else(||item.get("model")).and_then(Value::as_str).unwrap_or("");if raw.is_empty(){continue;}let id=raw.strip_prefix("models/").unwrap_or(raw).to_owned();let context=first_number(item,&["/context_length","/context_window","/max_context_length","/top_provider/context_length"]).map(|n|n.max(0.0)as u64);let input_m=first_number(item,&["/input_price_per_million","/pricing/input_per_million","/pricing/input"]).or_else(||item.pointer("/pricing/prompt").and_then(number).map(|n|n*1_000_000.0));let output_m=first_number(item,&["/output_price_per_million","/pricing/output_per_million","/pricing/output"]).or_else(||item.pointer("/pricing/completion").and_then(number).map(|n|n*1_000_000.0));let mut caps=Vec::new();let descr=format!("{} {} {}",id,item.get("name").and_then(Value::as_str).unwrap_or(""),item.pointer("/architecture/modality").or_else(||item.pointer("/architecture/input_modalities")).map(Value::to_string).unwrap_or_default()).to_lowercase();let params=item.get("supported_parameters").and_then(Value::as_array).map(|a|a.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();if descr.contains("image")||descr.contains("vision")||params.iter().any(|x|*x=="image"||*x=="vision"){caps.push("视觉".into());}if descr.contains("audio")||descr.contains("speech")||descr.contains("tts"){caps.push("音频".into());}if descr.contains("embed")||descr.contains("embedding"){caps.push("向量".into());}if descr.contains("reason")||id.contains("o1")||id.contains("o3")||id.contains("r1"){caps.push("推理".into());}if descr.contains("code")||id.contains("coder"){caps.push("代码".into());}if params.iter().any(|x|*x=="tools"||*x=="tool_choice")||item.get("supports_tools").and_then(Value::as_bool)==Some(true){caps.push("工具调用".into());}if caps.is_empty(){caps.push("文本".into());}let remaining=first_number(item,&["/remaining_quota","/quota_remaining","/remaining_tokens","/limits/remaining_quota"]);let tagged_free=id.ends_with(":free")||item.get("free").and_then(Value::as_bool)==Some(true);let priced_free=matches!((input_m,output_m),(Some(i),Some(o)) if i==0.0&&o==0.0);let info=ModelInfo{context_length:context,input_price_per_million:input_m,output_price_per_million:output_m,capabilities:caps,remaining_quota:remaining,free:tagged_free||priced_free};out.push((id,info));}}out.sort_by(|a,b|a.0.cmp(&b.0));out.dedup_by(|a,b|a.0==b.0);out}
+fn parse_model_catalog(v:&Value)->Vec<(String,ModelInfo)>{let items=v.get("data").or_else(||v.get("models")).and_then(Value::as_array);let mut out=Vec::new();if let Some(items)=items{for item in items{let raw=item.get("id").or_else(||item.get("name")).or_else(||item.get("model")).and_then(Value::as_str).unwrap_or("");if raw.is_empty(){continue;}let id=raw.strip_prefix("models/").unwrap_or(raw).to_owned();let context=first_number(item,&["/context_length","/context_window","/max_context_length","/top_provider/context_length"]).map(|n|n.max(0.0)as u64);let input_m=first_number(item,&["/input_price_per_million","/pricing/input_per_million","/pricing/input"]).or_else(||item.pointer("/pricing/prompt").and_then(number).map(|n|n*1_000_000.0));let output_m=first_number(item,&["/output_price_per_million","/pricing/output_per_million","/pricing/output"]).or_else(||item.pointer("/pricing/completion").and_then(number).map(|n|n*1_000_000.0));let mut caps=Vec::new();let descr=format!("{} {} {}",id,item.get("name").and_then(Value::as_str).unwrap_or(""),item.pointer("/architecture/modality").or_else(||item.pointer("/architecture/input_modalities")).map(Value::to_string).unwrap_or_default()).to_lowercase();let params=item.get("supported_parameters").and_then(Value::as_array).map(|a|a.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();if descr.contains("image")||descr.contains("vision")||params.iter().any(|x|*x=="image"||*x=="vision"){caps.push("视觉".into());}if descr.contains("audio")||descr.contains("speech")||descr.contains("tts"){caps.push("音频".into());}if descr.contains("embed")||descr.contains("embedding"){caps.push("向量".into());}if descr.contains("reason")||id.contains("o1")||id.contains("o3")||id.contains("r1"){caps.push("推理".into());}if descr.contains("code")||id.contains("coder"){caps.push("代码".into());}if params.iter().any(|x|*x=="tools"||*x=="tool_choice")||item.get("supports_tools").and_then(Value::as_bool)==Some(true){caps.push("工具调用".into());}if caps.is_empty(){caps.push("文本".into());}let remaining=first_number(item,&["/remaining_quota","/quota_remaining","/remaining_tokens","/limits/remaining_quota"]);let tagged_free=id.ends_with(":free")||item.get("free").and_then(Value::as_bool)==Some(true);let priced_free=matches!((input_m,output_m),(Some(i),Some(o)) if i==0.0&&o==0.0);let mut info=ModelInfo{context_length:context,input_price_per_million:input_m,output_price_per_million:output_m,capabilities:caps,remaining_quota:remaining,free:tagged_free||priced_free,source:String::new()};if model_info_meaningful(&info){info.source="provider".into();}out.push((id,info));}}out.sort_by(|a,b|a.0.cmp(&b.0));out.dedup_by(|a,b|a.0==b.0);out}
+#[derive(Clone)]struct MissingModel{provider_id:String,provider:String,model:String,info:ModelInfo}
+#[derive(Clone)]struct EnrichmentUpdate{provider_id:String,model:String,info:ModelInfo}
+struct EnrichmentOutcome{used:String,updates:Vec<EnrichmentUpdate>,unresolved:usize,total:usize}
+fn missing_models(config:&Config)->Vec<MissingModel>{let mut out=Vec::new();for provider in &config.providers{for model in &provider.models{let info=provider.model_info.get(model).cloned().unwrap_or_default();if model_info_needs_enrichment(&info){out.push(MissingModel{provider_id:provider.id.clone(),provider:provider.name.clone(),model:model.clone(),info});}}}out}
+fn apply_enrichment_to_config(config:&mut Config,updates:Vec<EnrichmentUpdate>)->usize{let mut applied=0;for update in updates{if let Some(provider)=config.providers.iter_mut().find(|provider|provider.id==update.provider_id){if !provider.models.iter().any(|model|model==&update.model){continue;}let target=provider.model_info.entry(update.model).or_default();if merge_model_info(target,&update.info){applied+=1;}}}applied}
+fn enrichment_candidates(config:&Config,metrics:&Metrics,cooling:&std::collections::HashSet<String>)->Vec<(Provider,String)>{let mut healthy=Vec::new();let mut all=Vec::new();for provider in config.providers.iter().filter(|p|p.enabled&&!cooling.contains(&p.name)){for model in &provider.models{let candidate=(provider.clone(),model.clone());all.push(candidate.clone());if !model_recently_failed(metrics,provider,model){healthy.push(candidate);}}}let mut list=if healthy.is_empty(){all}else{healthy};list.sort_by(|a,b|model_score(&b.0,&b.1,metrics,"balanced").partial_cmp(&model_score(&a.0,&a.1,metrics,"balanced")).unwrap_or(std::cmp::Ordering::Equal).then_with(||a.0.name.cmp(&b.0.name)));list.truncate(8);list}
+fn enrichment_prompt(models:&[MissingModel])->String{let mut text=String::from("你是模型元数据助手。请根据供应商和模型 ID，补全下列模型的公开规格。只输出 JSON，不要 Markdown 代码块，不要解释。\n\n模型列表：\n");for item in models{let info=&item.info;let context=info.context_length.map(|value|value.to_string()).unwrap_or_else(||"未知".into());let input=info.input_price_per_million.map(|value|format!("{value}")).unwrap_or_else(||"未知".into());let output=info.output_price_per_million.map(|value|format!("{value}")).unwrap_or_else(||"未知".into());let caps=if info.capabilities.is_empty()||(info.capabilities.len()==1&&info.capabilities[0]=="文本"){"未知".to_string()}else{info.capabilities.join("、")};let free=if info.free{"是"}else{"未知"};text.push_str(&format!("- 供应商: {}; 模型: {}; 已知上下文(token): {}; 已知输入价格(USD/1M): {}; 已知输出价格(USD/1M): {}; 已知能力: {}; 已知免费: {}\n",item.provider,item.model,context,input,output,caps,free));}text.push_str("\n输出格式：\n{\"models\":[{\"provider\":\"供应商名\",\"id\":\"完整模型ID\",\"context_length\":128000,\"input_price_per_million\":0.15,\"output_price_per_million\":0.6,\"capabilities\":[\"文本\",\"视觉\",\"工具调用\"]}]}\n\n规则：\n- 只返回列表中的模型，provider 和 id 必须原样返回。\n- context_length 用 token 整数；不确定填 null。\n- 价格用 USD / 1M tokens；不确定填 null，不要编造价格，也不要用 0 代替未知。\n- capabilities 只能从这些值中选择：文本、视觉、音频、向量、推理、代码、工具调用。\n- 已知字段不要修改。\n");text}
+fn parse_context_length(value:&Value)->Option<u64>{if let Some(number)=value.as_u64(){return(number>0&&number<=10_000_000).then_some(number);}if let Some(number)=value.as_f64(){return(number.is_finite()&&number>0.0&&number<=10_000_000.0).then_some(number as u64);}let text=value.as_str()?.trim().to_lowercase().replace(',',"").replace(' ',"");let(number,multiplier)=if let Some(value)=text.strip_suffix('k'){(value,1000.0)}else if let Some(value)=text.strip_suffix('m'){(value,1_000_000.0)}else{(text.as_str(),1.0)};let number=number.parse::<f64>().ok()?;let total=number*multiplier;(total>0.0&&total<=10_000_000.0).then_some(total as u64)}
+fn parse_price(value:&Value)->Option<f64>{let number=value.as_f64().or_else(||value.as_str().and_then(|text|text.trim().trim_start_matches('$').replace(',',"").parse::<f64>().ok()))?;(number.is_finite()&&(0.0..=10_000.0).contains(&number)).then_some(number)}
+fn normalize_capabilities(value:Option<&Value>)->Vec<String>{let mut out=Vec::new();if let Some(items)=value.and_then(Value::as_array){for item in items{if let Some(text)=item.as_str(){let lower=text.to_lowercase();let tag=if lower.contains("vision")||lower.contains("image")||text.contains("视觉"){"视觉"}else if lower.contains("audio")||lower.contains("speech")||text.contains("音频"){"音频"}else if lower.contains("embed")||text.contains("向量"){"向量"}else if lower.contains("reason")||text.contains("推理"){"推理"}else if lower.contains("code")||text.contains("代码"){"代码"}else if lower.contains("tool")||lower.contains("function")||text.contains("工具"){"工具调用"}else if lower.contains("text")||text.contains("文本"){"文本"}else{continue};if !out.iter().any(|existing|existing==tag){out.push(tag.to_string());}}}}out}
+fn parse_enrichment_response(text:&str,expected:&[MissingModel])->Result<Vec<EnrichmentUpdate>,String>{let start=match(text.find('{'),text.find('[')){(Some(a),Some(b))=>Some(a.min(b)),(a,b)=>a.or(b)}.ok_or_else(||"响应中没有 JSON".to_string())?;let end=match(text.rfind('}'),text.rfind(']')){(Some(a),Some(b))=>Some(a.max(b)),(a,b)=>a.or(b)}.ok_or_else(||"响应中没有 JSON".to_string())?;if end<start{return Err("响应 JSON 不完整".into());}let value:Value=serde_json::from_str(&text[start..=end]).map_err(|error|format!("元数据 JSON 解析失败：{error}"))?;let items=value.get("models").and_then(Value::as_array).or_else(||value.as_array()).ok_or_else(||"响应缺少 models 数组".to_string())?;let mut by_key:HashMap<(String,String),&MissingModel>=HashMap::new();let mut by_model:HashMap<String,Vec<&MissingModel>>=HashMap::new();for model in expected{by_key.insert((model.provider.to_lowercase(),model.model.to_lowercase()),model);by_model.entry(model.model.to_lowercase()).or_default().push(model);}let mut updates=Vec::new();for item in items{let id=item.get("id").or_else(||item.get("model")).and_then(Value::as_str).unwrap_or("").trim().trim_start_matches("models/").to_string();if id.is_empty(){continue;}let provider_name=item.get("provider").or_else(||item.get("provider_name")).and_then(Value::as_str).unwrap_or("").trim().to_lowercase();let targets:Vec<&MissingModel>=if !provider_name.is_empty(){by_key.get(&(provider_name,id.to_lowercase())).copied().into_iter().collect()}else{by_model.get(&id.to_lowercase()).cloned().unwrap_or_default()};if targets.is_empty(){continue;}let context=item.get("context_length").and_then(parse_context_length);let input=item.get("input_price_per_million").and_then(parse_price);let output=item.get("output_price_per_million").and_then(parse_price);let caps=normalize_capabilities(item.get("capabilities"));if context.is_none()&&input.is_none()&&output.is_none()&&caps.is_empty(){continue;}for target in targets{updates.push(EnrichmentUpdate{provider_id:target.provider_id.clone(),model:target.model.clone(),info:ModelInfo{context_length:context,input_price_per_million:input,output_price_per_million:output,capabilities:caps.clone(),remaining_quota:None,free:false,source:"ai".into()}});}}if updates.is_empty(){Err("没有解析到可用的模型元数据".into())}else{Ok(updates)}}
+async fn call_enrichment(provider:&Provider,model:&str,models:&[MissingModel])->Result<Vec<EnrichmentUpdate>,String>{let prompt=enrichment_prompt(models);let payload=json!({"model":model,"messages":[{"role":"system","content":"你是严谨的模型元数据助手，只输出 JSON。"},{"role":"user","content":prompt}],"temperature":0,"max_tokens":3000,"stream":false});let upstream=protocol_payload(provider,model,&payload);let url=protocol_url(provider,model,false);let request=protocol_headers(provider,build_client(provider).post(url)).json(&upstream).timeout(Duration::from_secs(90));let response=request.send().await.map_err(|error|error.to_string())?;let status=response.status();let raw=response.bytes().await.map_err(|error|error.to_string())?;if !status.is_success(){return Err(format!("HTTP {status}: {}",String::from_utf8_lossy(&raw).chars().take(200).collect::<String>()));}let normalized=normalize_response(&provider.protocol,model,&raw);let value:Value=serde_json::from_slice(&normalized).map_err(|error|format!("响应 JSON 解析失败：{error}"))?;let content=value.pointer("/choices/0/message/content").map(content_text).unwrap_or_default();if content.trim().is_empty(){return Err("上游没有返回文本内容".into());}parse_enrichment_response(&content,models)}
+async fn enrich_missing(missing:Vec<MissingModel>,candidates:Vec<(Provider,String)>)->Result<EnrichmentOutcome,String>{let total=missing.len();let mut updates=Vec::new();let mut used:Vec<String>=Vec::new();let mut unresolved=0;let mut selected:Option<(Provider,String)>=None;let mut last_error=String::new();for chunk in missing.chunks(12){let mut attempts:Vec<(Provider,String)>=Vec::new();if let Some(selected)=selected.clone(){attempts.push(selected);}for candidate in &candidates{if attempts.len()>=4{break;}if !attempts.iter().any(|(p,m)|p.id==candidate.0.id&&m==&candidate.1){attempts.push(candidate.clone());}}let mut chunk_ok=false;for(provider,model)in attempts{match call_enrichment(&provider,&model,chunk).await{Ok(chunk_updates)=>{let name=format!("{}/{}",provider.name,model);if !used.iter().any(|item|item==&name){used.push(name);}updates.extend(chunk_updates);selected=Some((provider,model));chunk_ok=true;break;},Err(error)=>last_error=format!("{}/{}: {error}",provider.name,model)}}if !chunk_ok{unresolved+=chunk.len();}}if updates.is_empty(){Err(if last_error.is_empty(){"没有获得可用元数据".into()}else{last_error})}else{Ok(EnrichmentOutcome{used:used.join(", "),updates,unresolved,total})}}
 fn model_order_keys(c:&Config)->Vec<String>{let mut valid=Vec::new();for p in &c.providers{for m in &p.models{valid.push(model_key(p,m));}}let mut out=Vec::new();for k in &c.model_pool_order{if valid.contains(k)&&!out.contains(k){out.push(k.clone());}}for k in valid{if !out.contains(&k){out.push(k);}}out}
 fn model_stats(p:&Provider,model:&str,metrics:&Metrics)->Option<(f64,f64,usize)>{let samples:Vec<&RouteEvent>=metrics.events.iter().filter(|e|e.provider==p.name&&e.model==model).take(30).collect();if samples.is_empty(){return None;}let successes=samples.iter().filter(|e|e.success).count();let latency=samples.iter().map(|e|e.latency_ms as f64).sum::<f64>()/samples.len()as f64;Some((successes as f64/samples.len()as f64,latency,samples.len()))}
 fn model_recently_failed(metrics:&Metrics,p:&Provider,model:&str)->bool{metrics.events.iter().find(|event|event.provider==p.name&&event.model==model).map(|event|!event.success&&(Utc::now()-event.at).num_seconds()<300).unwrap_or(false)}
 fn model_score(p:&Provider,model:&str,metrics:&Metrics,strategy:&str)->f64{let info=p.model_info.get(model);let(health,latency)=model_stats(p,model,metrics).map(|(h,l,_)|(h,l)).unwrap_or((0.75,2500.0));let speed=(1.0-((latency-300.0)/9700.0).clamp(0.0,1.0)).clamp(0.0,1.0);let input=info.and_then(|i|i.input_price_per_million).or_else(||if p.input_price_per_million>0.0{Some(p.input_price_per_million)}else{None});let output=info.and_then(|i|i.output_price_per_million).or_else(||if p.output_price_per_million>0.0{Some(p.output_price_per_million)}else{None});let price=if input.is_some()||output.is_some(){(1.0/(1.0+(input.unwrap_or(0.0)+output.unwrap_or(0.0))/5.0)).clamp(0.0,1.0)}else{0.5};let context=info.and_then(|i|i.context_length).map(|n|(n as f64/200_000.0).clamp(0.0,1.0)).unwrap_or(0.25);let capability=info.map(|i|(i.capabilities.len()as f64/5.0).clamp(0.2,1.0)).unwrap_or(0.2);let weights=match strategy{"fastest"=>(0.20,0.55,0.10,0.05,0.10),"reliable"=>(0.65,0.15,0.10,0.05,0.05),"cheapest"=>(0.20,0.10,0.55,0.10,0.05),"smartest"=>(0.20,0.10,0.05,0.25,0.40),_=>(0.40,0.20,0.20,0.10,0.10)};health*weights.0+speed*weights.1+price*weights.2+context*weights.3+capability*weights.4}
 fn strategy_label(strategy:&str)->&'static str{match strategy{"manual"=>"手动顺序","fastest"=>"最快优先","reliable"=>"可靠优先","cheapest"=>"最低成本","smartest"=>"能力优先",_=>"综合均衡"}}
-fn model_price_text(p:&Provider,info:&ModelInfo)->String{if info.free{return "免费".into();}let input=info.input_price_per_million.or_else(||if p.input_price_per_million>0.0{Some(p.input_price_per_million)}else{None});let output=info.output_price_per_million.or_else(||if p.output_price_per_million>0.0{Some(p.output_price_per_million)}else{None});match(input,output){(Some(i),Some(o))=>format!("${i:.4} / ${o:.4}"),(Some(i),None)=>format!("${i:.4} / 未知"),(None,Some(o))=>format!("未知 / ${o:.4}"),_=>"未知".into()}}
+fn fmt_price_value(value:f64)->String{if value>=0.01{format!("{value:.2}")}else if value>=0.001{format!("{value:.4}")}else if value>0.0{format!("{value:.6}")}else{"0".into()}}
+fn model_price_text(p:&Provider,info:&ModelInfo)->String{if info.free{return "免费".into();}let input=info.input_price_per_million.or_else(||if p.input_price_per_million>0.0{Some(p.input_price_per_million)}else{None});let output=info.output_price_per_million.or_else(||if p.output_price_per_million>0.0{Some(p.output_price_per_million)}else{None});match(input,output){(Some(i),Some(o))=>format!("${}/${}",fmt_price_value(i),fmt_price_value(o)),(Some(i),None)=>format!("${}/未知",fmt_price_value(i)),(None,Some(o))=>format!("未知/${}",fmt_price_value(o)),_=>"未知".into()}}
 fn add_provider_headers(p:&Provider,mut r:reqwest::RequestBuilder)->reqwest::RequestBuilder{if !p.api_key.is_empty(){let h=header::HeaderName::from_bytes(p.auth_header.as_bytes()).unwrap_or(header::AUTHORIZATION);let s=if p.auth_prefix.is_empty(){p.api_key.clone()}else{format!("{} {}",p.auth_prefix,p.api_key)};if let Ok(v)=HeaderValue::from_str(&s){r=r.header(h,v);}}if let Ok(Value::Object(map))=serde_json::from_str::<Value>(&p.headers_json){for(k,v)in map{if let(Some(s),Ok(h))=(v.as_str(),header::HeaderName::from_bytes(k.as_bytes())){if let Ok(v)=HeaderValue::from_str(s){r=r.header(h,v);}}}}r}
 fn take_slot(active:&AtomicUsize,limit:usize)->bool{loop{let n=active.load(Ordering::Relaxed);if n>=limit.max(1){return false;}if active.compare_exchange_weak(n,n+1,Ordering::AcqRel,Ordering::Relaxed).is_ok(){return true;}}}struct Slot(Arc<AtomicUsize>);impl Drop for Slot{fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}}
 
@@ -367,12 +408,12 @@ struct App{
     tray:Option<tray_icon::TrayIcon>,tray_ids:Option<[tray_icon::menu::MenuId;5]>,tray_events:Receiver<tray_icon::menu::MenuId>,start_minimized:bool,hidden_to_tray:bool,
     edit:bool,edit_index:Option<usize>,edit_provider:Provider,edit_models:String,show_key:bool,
     alias_text:String,allow_text:String,forward_text:String,export_path:String,import_path:String,filter:String,
-    test_rx:Option<Receiver<String>>,test_status:String,model_catalog:Vec<(String,ModelInfo)>,model_fetch_rx:Option<Receiver<(String,Result<Vec<(String,ModelInfo)>,String>)>>,model_fetch_status:String,toast:Option<(String,f32)>,confirm_exit:bool,
+    test_rx:Option<Receiver<String>>,test_status:String,model_catalog:Vec<(String,ModelInfo)>,model_fetch_rx:Option<Receiver<(String,Result<Vec<(String,ModelInfo)>,String>)>>,model_fetch_status:String,enrich_rx:Option<Receiver<Result<EnrichmentOutcome,String>>>,enrich_status:String,toast:Option<(String,f32)>,confirm_exit:bool,
 }
 impl App{
     fn new(ctx:egui::Context)->Self{
         let config=load_config();let metrics=load_metrics(&config);let shared=Arc::new(AsyncRwLock::new(config.clone()));let circuit=Arc::new(Mutex::new(HashMap::new()));let tray_pair=make_tray_icon();let(tray,tray_ids)=match tray_pair{Some((t,ids))=>(Some(t),Some(ids)),None=>(None,None)};let (tray_event_tx,tray_events)=mpsc::channel();if tray.is_some(){let repaint=ctx.clone();let show_id=tray_ids.as_ref().map(|ids|ids[0].clone());thread::spawn(move||{let receiver=tray_icon::menu::MenuEvent::receiver();while let Ok(event)=receiver.recv(){if show_id.as_ref()==Some(&event.id){repaint.send_viewport_cmd(egui::ViewportCommand::Visible(true));repaint.send_viewport_cmd(egui::ViewportCommand::Focus);}if tray_event_tx.send(event.id).is_err(){break;}repaint.request_repaint();}});}let start_minimized=std::env::args().any(|a|a=="--start-minimized");if config.start_at_login{let _=set_login_start(true);}
-        let mut a=Self{config,shared,metrics:Arc::new(AsyncRwLock::new(metrics)),circuit,tray,tray_ids,tray_events,start_minimized,hidden_to_tray:false,rt:tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Tokio runtime"),range:TimeRange::Today,page:Page::Overview,running:false,running_port:None,stop_tx:None,status:"尚未启动".into(),edit:false,edit_index:None,edit_provider:Provider::default(),edit_models:String::new(),show_key:false,alias_text:String::new(),allow_text:String::new(),forward_text:String::new(),export_path:"llmrouter-export.json".into(),import_path:"llmrouter-export.json".into(),filter:String::new(),test_rx:None,test_status:String::new(),model_catalog:Vec::new(),model_fetch_rx:None,model_fetch_status:String::new(),toast:None,confirm_exit:false};
+        let mut a=Self{config,shared,metrics:Arc::new(AsyncRwLock::new(metrics)),circuit,tray,tray_ids,tray_events,start_minimized,hidden_to_tray:false,rt:tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Tokio runtime"),range:TimeRange::Today,page:Page::Overview,running:false,running_port:None,stop_tx:None,status:"尚未启动".into(),edit:false,edit_index:None,edit_provider:Provider::default(),edit_models:String::new(),show_key:false,alias_text:String::new(),allow_text:String::new(),forward_text:String::new(),export_path:"llmrouter-export.json".into(),import_path:"llmrouter-export.json".into(),filter:String::new(),test_rx:None,test_status:String::new(),model_catalog:Vec::new(),model_fetch_rx:None,model_fetch_status:String::new(),enrich_rx:None,enrich_status:String::new(),toast:None,confirm_exit:false};
         a.alias_text=a.config.model_aliases.iter().map(|(k,v)|format!("{} = {}",k,v.join(","))).collect::<Vec<_>>().join("\n");a.allow_text=a.config.allowed_models.join("\n");a.forward_text=a.config.forward_headers.join("\n");
         if a.config.start_service_on_launch||a.start_minimized{a.start();}a
     }
@@ -381,17 +422,27 @@ impl App{
     fn save(&mut self){let gateway_secure=if let Ok(e)=keyring::Entry::new("llmrouter","gateway-key"){if self.config.local_api_key.is_empty(){let _=e.delete_credential();true}else{e.set_password(&self.config.local_api_key).is_ok()}}else{false};let providers_secure=self.config.providers.iter().filter(|p|!p.api_key.is_empty()).all(|p|keyring::Entry::new("llmrouter",&p.id).and_then(|e|e.set_password(&p.api_key)).is_ok());let startup=set_login_start(self.config.start_at_login);let config_saved=save_config(&self.config);let c=self.config.clone();self.rt.block_on(async{*self.shared.write().await=c;});let msg=if !config_saved{format!("无法写入配置文件：{}",cfg_path().display())}else if let Err(e)=startup{format!("配置已保存，登录启动设置失败：{e}")}else if !gateway_secure||!providers_secure{"配置已保存，但系统凭据库未能保存所有密钥；请检查权限并重新输入密钥".into()}else{"设置已保存；密钥存于系统凭据库".into()};self.toast=Some((msg,6.0));let restart=self.running&&self.running_port!=Some(self.config.listen_port);if restart{self.stop();self.start();if self.running{self.toast=Some((format!("设置已保存；路由服务已在 127.0.0.1:{} 重启",self.config.listen_port),6.0));}}}
     fn open_editor(&mut self,index:Option<usize>){self.edit_index=index;self.edit_provider=index.and_then(|i|self.config.providers.get(i).cloned()).unwrap_or_default();self.edit_models=self.edit_provider.models.join("\n");self.model_catalog.clear();self.model_fetch_status.clear();self.edit=true;self.show_key=false;}
     fn fetch_model_list(&mut self){let p=self.edit_provider.clone();if p.base_url.trim().is_empty(){self.model_fetch_status="请先填写供应商 Base URL".into();return;}let provider_id=p.id.clone();let(tx,rx)=mpsc::channel();self.model_fetch_rx=Some(rx);self.model_catalog.clear();self.model_fetch_status=format!("正在获取 {} 的模型…",p.name);thread::spawn(move||{let result=(||->Result<Vec<(String,ModelInfo)>,String>{let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|e.to_string())?;rt.block_on(async move{let url=model_list_url(&p);let req=protocol_headers(&p,build_client(&p).get(url));let response=req.timeout(Duration::from_secs(20)).send().await.map_err(|e|e.to_string())?;let status=response.status();let body=response.text().await.map_err(|e|e.to_string())?;if !status.is_success(){return Err(format!("HTTP {status}: {}",body.chars().take(220).collect::<String>()));}let value:Value=serde_json::from_str(&body).map_err(|e|format!("模型列表 JSON 解析失败：{e}"))?;let models=parse_model_catalog(&value);if models.is_empty(){Err("响应中没有找到 data/models 模型列表".into())}else{Ok(models)}})})();let _=tx.send((provider_id,result));});}
-    fn append_catalog_model(&mut self,id:&str,info:&ModelInfo){if !self.edit_models.lines().any(|line|line.trim()==id){if !self.edit_models.trim().is_empty(){self.edit_models.push('\n');}self.edit_models.push_str(id);}self.edit_provider.model_info.insert(id.to_owned(),info.clone());}
+    fn append_catalog_model(&mut self,id:&str,info:&ModelInfo){if !self.edit_models.lines().any(|line|line.trim()==id){if !self.edit_models.trim().is_empty(){self.edit_models.push('\n');}self.edit_models.push_str(id);}let target=self.edit_provider.model_info.entry(id.to_owned()).or_default();merge_provider_info(target,info);}
     fn save_editor(&mut self){let mut p=self.edit_provider.clone();p.name=p.name.trim().into();p.base_url=p.base_url.trim().trim_end_matches('/').into();p.chat_path=p.chat_path.trim().into();p.proxy_url=p.proxy_url.trim().into();if p.chat_path.is_empty(){p.chat_path=if p.protocol=="Anthropic"{"/v1/messages".into()}else{"/chat/completions".into()};}p.models=self.edit_models.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();let mut seen=std::collections::HashSet::new();p.models.retain(|model|seen.insert(model.clone()));if p.name.is_empty()||p.base_url.is_empty()||p.models.is_empty(){self.toast=Some(("请填写供应商名、Base URL 和至少一个模型".into(),4.0));return;}
         match url::Url::parse(&p.base_url){Ok(parsed)if parsed.scheme()=="http"||parsed.scheme()=="https"=>{},_=>{self.toast=Some(("Base URL 必须是有效的 http/https 地址".into(),4.0));return;}}
         if !p.proxy_url.is_empty(){match url::Url::parse(&p.proxy_url){Ok(parsed)if matches!(parsed.scheme(),"http"|"https"|"socks5"|"socks5h")=>{},_=>{self.toast=Some(("代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头".into(),4.0));return;}}}
         if p.headers_json.trim().is_empty(){p.headers_json="{}".into();}
         match serde_json::from_str::<Value>(&p.headers_json){Ok(Value::Object(_))=>{},_=>{self.toast=Some(("自定义 Header 必须是 JSON 对象".into(),4.0));return;}}
         if self.config.providers.iter().enumerate().any(|(i,existing)|existing.name==p.name&&Some(i)!=self.edit_index){self.toast=Some(("供应商名称已存在，请使用唯一名称".into(),4.0));return;}
-        p.model_info.retain(|model,_|p.models.iter().any(|m|m==model));for(id,info)in &self.model_catalog{if p.models.iter().any(|m|m==id){p.model_info.entry(id.clone()).or_insert_with(||info.clone());}}
+        p.model_info.retain(|model,_|p.models.iter().any(|m|m==model));for(id,info)in &self.model_catalog{if p.models.iter().any(|m|m==id){let target=p.model_info.entry(id.clone()).or_default();merge_provider_info(target,info);}}
         let key_saved=if let Ok(entry)=keyring::Entry::new("llmrouter",&p.id){if p.api_key.is_empty(){let _=entry.delete_credential();true}else{entry.set_password(&p.api_key).is_ok()}}else{false};
         if let Some(i)=self.edit_index{if i<self.config.providers.len(){self.config.providers[i]=p;}}else{self.config.providers.push(p);}self.save();self.edit=false;if !key_saved{self.toast=Some(("系统凭据库不可用：本次运行可用，但 API Key 未持久保存".into(),6.0));}}
     fn test_provider(&mut self,p:Provider){let(tx,rx)=mpsc::channel();self.test_rx=Some(rx);self.test_status=format!("正在测试 {}…",p.name);thread::spawn(move||{let result=(||->Result<String,String>{let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|e.to_string())?;rt.block_on(async move{let client=build_client(&p);let url=model_list_url(&p);let req=protocol_headers(&p,client.get(url));let response=req.timeout(Duration::from_secs(15)).send().await.map_err(|e|e.to_string())?;if response.status().is_success(){Ok(format!("连接成功 · HTTP {}",response.status()))}else{let status=response.status();let body=response.text().await.unwrap_or_default();Err(format!("HTTP {status}: {}",body.chars().take(180).collect::<String>()))}})})();let _=tx.send(match result{Ok(s)=>s,Err(e)=>format!("测试失败：{e}")});});}
+    fn enrich_models(&mut self){
+        let missing=missing_models(&self.config);if missing.is_empty(){self.enrich_status="没有需要补全的模型信息".into();return;}
+        let metrics=self.rt.block_on(async{self.metrics.read().await.clone()});
+        let mut cooling=std::collections::HashSet::new();for provider in &self.config.providers{if provider_cooling(&self.circuit,&provider.name){cooling.insert(provider.name.clone());}}
+        let candidates=enrichment_candidates(&self.config,&metrics,&cooling);
+        if candidates.is_empty(){self.enrich_status="没有可用的上游模型（请先启用供应商）".into();return;}
+        let total=missing.len();let(tx,rx)=mpsc::channel();self.enrich_rx=Some(rx);self.enrich_status=format!("正在补全 {} 个模型（{} 个候选模型）…",total,candidates.len());
+        thread::spawn(move||{let result=(||->Result<EnrichmentOutcome,String>{let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|e.to_string())?;rt.block_on(enrich_missing(missing,candidates))})();let _=tx.send(result);});
+    }
+    fn apply_enrichment(&mut self,updates:Vec<EnrichmentUpdate>)->usize{let applied=apply_enrichment_to_config(&mut self.config,updates);if applied>0{self.save();}applied}
     fn import_config(&mut self){match fs::read_to_string(&self.import_path).ok().and_then(|s|serde_json::from_str::<Config>(&s).ok()){Some(mut c)=>{if let Err(message)=validate_config(&c){self.toast=Some((format!("导入失败：{message}"),5.0));return;}let mut ids=std::collections::HashSet::new();for p in &mut c.providers{if p.id.is_empty()||!ids.insert(p.id.clone()){p.id=uuid::Uuid::new_v4().to_string();ids.insert(p.id.clone());}}c.local_api_key=self.config.local_api_key.clone();for p in &mut c.providers{if let Ok(e)=keyring::Entry::new("llmrouter",&p.id){if let Ok(k)=e.get_password(){p.api_key=k;}}}self.config=c;self.alias_text=self.config.model_aliases.iter().map(|(k,v)|format!("{} = {}",k,v.join(","))).collect::<Vec<_>>().join("\n");self.allow_text=self.config.allowed_models.join("\n");self.forward_text=self.config.forward_headers.join("\n");self.save();},None=>self.toast=Some(("导入失败：无法读取或解析 JSON 配置".into(),4.0))}}
     fn export_config(&mut self){self.apply_aliases();let data=match serde_json::to_string_pretty(&self.config){Ok(s)=>s,Err(e)=>{self.toast=Some((format!("导出失败：{e}"),4.0));return;}};match fs::write(&self.export_path,data){Ok(())=>self.toast=Some(("已导出（不包含 API Key）".into(),3.0)),Err(e)=>self.toast=Some((format!("导出失败：{e}"),4.0))}}
     fn apply_aliases(&mut self){let mut aliases=BTreeMap::new();for line in self.alias_text.lines(){if let Some((name,list))=line.split_once('='){let name=name.trim();let targets:Vec<String>=list.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();if !name.is_empty()&&!targets.is_empty(){aliases.insert(name.to_string(),targets);}}}self.config.model_aliases=aliases;self.config.allowed_models=self.allow_text.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();self.config.forward_headers=self.forward_text.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_ascii_lowercase).collect();}
@@ -411,12 +462,14 @@ fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
     if self.edit{self.editor(ctx);}if self.confirm_exit{egui::Window::new("退出确认").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{ui.label("退出将停止本地路由服务。确定继续吗？");ui.horizontal(|ui|{if ui.button("取消").clicked(){self.confirm_exit=false;}if ui.button("停止服务并退出").clicked(){self.stop();ctx.send_viewport_cmd(egui::ViewportCommand::Close);}});});}
     let catalog_result=self.model_fetch_rx.as_ref().and_then(|rx|rx.try_recv().ok());if let Some((provider_id,result))=catalog_result{self.model_fetch_rx=None;if self.edit_provider.id==provider_id{match result{Ok(models)=>{let free=models.iter().filter(|(_,info)|info.free).count();self.model_fetch_status=format!("获取到 {} 个模型，其中 {} 个识别为免费",models.len(),free);self.model_catalog=models;},Err(e)=>self.model_fetch_status=format!("获取模型失败：{e}")}}}
     let test_result=self.test_rx.as_ref().and_then(|rx|rx.try_recv().ok());if let Some(msg)=test_result{self.test_status=msg;self.test_rx=None;}
+    let enrichment_result=self.enrich_rx.as_ref().and_then(|rx|rx.try_recv().ok());if let Some(result)=enrichment_result{self.enrich_rx=None;match result{Ok(outcome)=>{let applied=self.apply_enrichment(outcome.updates);let total=outcome.total;let message=if applied==0{"AI 未补全新字段".to_string()}else{format!("AI 补全 {applied}/{total} 个模型（使用 {}）",outcome.used)};let message=if outcome.unresolved>0{format!("{message}；{} 个模型暂无结果",outcome.unresolved)}else{message};self.enrich_status=message.clone();self.toast=Some((message,7.0));},Err(error)=>{self.enrich_status=format!("补全失败：{error}");self.toast=Some((self.enrich_status.clone(),7.0));}}}
     if let Some((msg,t))=&mut self.toast{egui::Area::new("toast".into()).anchor(egui::Align2::RIGHT_BOTTOM,egui::vec2(-20.0,-18.0)).show(ctx,|ui|{egui::Frame::none().fill(PANEL_ALT).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(14.0,10.0)).show(ui,|ui|{ui.label(msg.as_str());});});*t-=ctx.input(|i|i.unstable_dt);if *t<=0.0{self.toast=None;}}
     ctx.request_repaint_after(Duration::from_millis(800));
 }
 }
 fn nav(ui:&mut egui::Ui,page:&mut Page,to:Page,icon:&str,title:&str){let selected=*page==to;let r=egui::Frame::none().fill(if selected{Color32::from_rgb(31,47,70)}else{BG}).rounding(egui::Rounding::same(7.0)).inner_margin(egui::Margin::symmetric(11.0,9.0)).show(ui,|ui|{ui.set_width(ui.available_width());ui.horizontal(|ui|{ui.label(RichText::new(icon).color(if selected{BLUE}else{MUTED}));ui.label(RichText::new(title).color(if selected{TEXT}else{MUTED}));});}).response;if r.interact(egui::Sense::click()).clicked(){*page=to;}}
 fn form(ui:&mut egui::Ui,label:&str,value:&mut String,hint:&str){ui.add_space(5.0);ui.label(RichText::new(label).size(11.0).color(MUTED));ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY));}
+fn table_cell(ui:&mut egui::Ui,text:RichText,w:f32)->egui::Response{ui.allocate_ui_with_layout(Vec2::new(w,18.0),egui::Layout::left_to_right(egui::Align::Center),|ui|{ui.set_width(w);ui.add(egui::Label::new(text).truncate(true));}).response}
 fn panel<R>(ui:&mut egui::Ui,title:&str,sub:&str,f:impl FnOnce(&mut egui::Ui)->R){egui::Frame::none().fill(PANEL).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(10.0)).inner_margin(egui::Margin::same(15.0)).show(ui,|ui|{ui.label(RichText::new(title).strong().color(TEXT));ui.label(RichText::new(sub).size(10.0).color(MUTED));ui.separator();f(ui);});}
 fn metric(ui:&mut egui::Ui,title:&str,value:impl Into<String>,sub:impl Into<String>,color:Color32){let value=value.into();let sub=sub.into();egui::Frame::none().fill(PANEL).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(9.0)).inner_margin(egui::Margin::same(13.0)).show(ui,|ui|{ui.label(RichText::new(title).size(11.0).color(MUTED));ui.label(RichText::new(value).size(21.0).strong().color(TEXT));ui.label(RichText::new(sub).size(10.0).color(color));});}
 impl App{
@@ -603,6 +656,8 @@ impl App{
         else{rows.sort_by(|a,b|model_tier(&a.0,&a.1).cmp(&model_tier(&b.0,&b.1)).then_with(||order.iter().position(|k|k==&model_key(&a.0,&a.1)).unwrap_or(usize::MAX).cmp(&order.iter().position(|k|k==&model_key(&b.0,&b.1)).unwrap_or(usize::MAX))));}
         let displayed_order=rows.iter().map(|(p,m,_)|model_key(p,m)).collect::<Vec<_>>();
         let mut move_item:Option<(String,isize)>=None;
+        let missing_count=missing_models(&self.config).len();
+        let enriching=self.enrich_rx.is_some();
         panel(ui,"模型池综合视图",&format!("{} 个模型 · 首选层→经济层→免费兜底层；层内按策略排序",rows.len()),|ui|{
             ui.horizontal(|ui|{
                 ui.label("路由策略");
@@ -617,26 +672,50 @@ impl App{
                 let expl=if selection=="manual"{"↑↓调整同一回退层内的顺序；免费模型自动进入免费兜底层"}else{"按首选→经济→免费分层，层内综合健康度、速度、价格、上下文和能力"};
                 ui.label(RichText::new(expl).size(10.0).color(MUTED));
             });
+            ui.horizontal_wrapped(|ui|{
+                let label=if enriching{"AI 补全中…".to_string()}else{format!("AI 补全缺失信息（{missing_count}）")};
+                if ui.add_enabled(!enriching&&missing_count>0,egui::Button::new(label)).clicked(){self.enrich_models();}
+                if !self.enrich_status.is_empty(){ui.label(RichText::new(&self.enrich_status).size(10.0).color(MUTED));}
+                ui.label(RichText::new("供应商字段优先；AI 推断标记 [AI]，仅供参考").size(9.0).color(MUTED));
+            });
             if rows.is_empty(){ui.label(RichText::new("模型池为空；添加供应商并获取模型列表，或手动填写模型 ID。 ").color(MUTED));}
             else{
-                ui.horizontal_wrapped(|ui|{head(ui,"供应商 / 模型",235.0);head(ui,"回退层",75.0);head(ui,"健康度 / 样本",105.0);head(ui,"平均延迟",85.0);head(ui,"上下文",70.0);head(ui,"能力",115.0);head(ui,"输入 / 输出价格",120.0);head(ui,"额度剩余",100.0);head(ui,"得分",50.0);});ui.separator();
-                for(i,(p,model,score))in rows.iter().enumerate(){
-                    let info=p.model_info.get(model).cloned().unwrap_or_default();
-                    let stats=model_stats(p,model,metrics);
-                    let health=stats.map(|(rate,_,n)|format!("{:.0}% / {}",rate*100.0,n)).unwrap_or_else(||"暂无数据".into());
-                    let latency=stats.map(|(_,ms,_)|format!("{ms:.0} ms")).unwrap_or_else(||"未知".into());
-                    let context=info.context_length.map(|n|format!("{}k",n/1000)).unwrap_or_else(||"未知".into());
-                    let price=model_price_text(p,&info);
-                    let quota=quota_display(p,model,metrics);let tier=model_tier(p,model);
-                    ui.horizontal_wrapped(|ui|{
-                        ui.label(RichText::new(format!("{} / {}{}",p.name,model,if !p.enabled{"（停用）"}else{""})).color(if p.enabled{TEXT}else{MUTED}));
-                        ui.label(tier_label(tier));ui.label(RichText::new(health).color(if stats.map(|x|x.0>=0.8).unwrap_or(false){GREEN}else{ORANGE}));
-                        ui.label(latency);ui.label(context);
-                        ui.label(if info.capabilities.is_empty(){"未知".to_owned()}else{info.capabilities.join("·")});
-                        ui.label(price);ui.label(quota);ui.label(RichText::new(format!("{:.0}",score*100.0)).color(BLUE));
-                        if selection=="manual"{let key=model_key(p,model);let can_up=i>0&&model_tier(p,model)==model_tier(&rows[i-1].0,&rows[i-1].1);let can_down=i+1<rows.len()&&model_tier(p,model)==model_tier(&rows[i+1].0,&rows[i+1].1);if ui.add_enabled(can_up,egui::Button::new("↑")).clicked(){move_item=Some((key.clone(),-1));}if ui.add_enabled(can_down,egui::Button::new("↓")).clicked(){move_item=Some((key,1));}}
+                let name_column=(ui.available_width()-500.0).clamp(160.0,420.0);
+                egui::ScrollArea::horizontal().id_source("model_pool_table_scroll").auto_shrink([false,true]).show(ui,|ui|{
+                    egui::Grid::new("model_pool_grid").num_columns(9).spacing([5.0,4.0]).striped(true).show(ui,|ui|{
+                        for(header,width)in [("供应商 / 模型",name_column),("回退层",45.0),("健康度 / 样本",75.0),("平均延迟",55.0),("上下文",45.0),("能力",80.0),("价格 /1M",80.0),("额度",45.0),("得分",35.0)]{table_cell(ui,RichText::new(header).size(10.0).color(MUTED),width);}
+                        ui.end_row();
+                        for(i,(p,model,score))in rows.iter().enumerate(){
+                            let info=p.model_info.get(model).cloned().unwrap_or_default();
+                            let stats=model_stats(p,model,metrics);
+                            let health=stats.map(|(rate,_,n)|format!("{:.0}% / {}",rate*100.0,n)).unwrap_or_else(||"暂无数据".into());
+                            let health_color=match stats{None=>MUTED,Some((rate,_,_))if rate>=0.8=>GREEN,Some((rate,_,_))if rate>=0.5=>ORANGE,Some(_)=>RED};
+                            let latency=stats.map(|(_,ms,_)|format!("{ms:.0} ms")).unwrap_or_else(||"未知".into());
+                            let context=info.context_length.map(|n|format!("{}k",n/1000)).unwrap_or_else(||"未知".into());
+                            let price=model_price_text(p,&info);
+                            let quota=quota_display(p,model,metrics);let tier=model_tier(p,model);
+                            let caps=if info.capabilities.is_empty(){"未知".to_string()}else{info.capabilities.join("·")};
+                            let name=format!("{} / {}",p.name,model);
+                            let show_arrows=selection=="manual";
+                            ui.allocate_ui_with_layout(Vec2::new(name_column,20.0),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                                ui.set_width(name_column);
+                                let name_width=(name_column-if show_arrows{60.0}else{30.0}).max(90.0);
+                                ui.add_sized([name_width,18.0],egui::Label::new(RichText::new(truncate_text(&name,30)).color(if p.enabled{TEXT}else{MUTED})).truncate(true)).on_hover_text(&name);
+                                if info.source=="ai"||info.source=="mixed"{ui.label(RichText::new("AI").size(8.5).color(ORANGE)).on_hover_text("部分字段由大模型推断，仅供参考");}
+                                if show_arrows{let key=model_key(p,model);let can_up=i>0&&model_tier(p,model)==model_tier(&rows[i-1].0,&rows[i-1].1);let can_down=i+1<rows.len()&&model_tier(p,model)==model_tier(&rows[i+1].0,&rows[i+1].1);if ui.add_enabled(can_up,egui::Button::new("↑").small()).clicked(){move_item=Some((key.clone(),-1));}if ui.add_enabled(can_down,egui::Button::new("↓").small()).clicked(){move_item=Some((key,1));}}
+                            });
+                            table_cell(ui,RichText::new(tier_label(tier)).size(10.0),45.0);
+                            table_cell(ui,RichText::new(health).size(10.0).color(health_color),75.0);
+                            table_cell(ui,RichText::new(latency).size(10.0),55.0);
+                            table_cell(ui,RichText::new(context).size(10.0),45.0);
+                            table_cell(ui,RichText::new(truncate_text(&caps,14)).size(10.0),80.0).on_hover_text(&caps);
+                            table_cell(ui,RichText::new(price.clone()).size(10.0),80.0).on_hover_text(&price);
+                            table_cell(ui,RichText::new(quota.clone()).size(10.0),45.0).on_hover_text(&quota);
+                            table_cell(ui,RichText::new(format!("{:.0}",score*100.0)).size(10.0).color(BLUE),35.0);
+                            ui.end_row();
+                        }
                     });
-                }
+                });
             }
         });
         if selection!=current{
@@ -663,7 +742,28 @@ impl App{
     fn activity(&mut self,ui:&mut egui::Ui){
         ui.horizontal(|ui|{ui.vertical(|ui|{ui.label(RichText::new("路由记录").size(23.0).strong().color(TEXT));ui.label(RichText::new("JSONL 持久化日志 · 按供应商、模型或状态过滤").size(11.0).color(MUTED));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.text_edit_singleline(&mut self.filter);ui.label("⌕");});});ui.add_space(10.0);
         ui.horizontal(|ui|{ui.label("导出路径");ui.text_edit_singleline(&mut self.export_path);if ui.button("导出 CSV").clicked(){self.export_csv();}});
-        let m=self.rt.block_on(async{self.metrics.read().await.clone()});panel(ui,"事件时间线",&format!("{} 条保留记录",m.events.len()),|ui|{ui.horizontal(|ui|{head(ui,"时间",95.0);head(ui,"请求",110.0);head(ui,"实际路由",230.0);head(ui,"状态",130.0);head(ui,"耗时",65.0);head(ui,"Token",70.0);});ui.separator();let needle=self.filter.to_lowercase();for e in m.events.iter().filter(|e|needle.is_empty()||e.provider.to_lowercase().contains(&needle)||e.model.to_lowercase().contains(&needle)||e.requested_model.to_lowercase().contains(&needle)||e.status.to_lowercase().contains(&needle)){row(ui,e);}});ui.add_space(8.0);ui.label(RichText::new(format!("统计日志：{}。Token 用量取上游 usage；估算费用按供应商设置单价计算。",self.config.log_file)).size(10.0).color(MUTED));
+        let m=self.rt.block_on(async{self.metrics.read().await.clone()});
+        panel(ui,"事件时间线",&format!("{} 条保留记录",m.events.len()),|ui|{
+            let needle=self.filter.to_lowercase();
+            let filtered:Vec<&RouteEvent>=m.events.iter().filter(|e|needle.is_empty()||e.provider.to_lowercase().contains(&needle)||e.model.to_lowercase().contains(&needle)||e.requested_model.to_lowercase().contains(&needle)||e.status.to_lowercase().contains(&needle)).collect();
+            egui::ScrollArea::vertical().id_source("activity_table_scroll").max_height(560.0).auto_shrink([false,false]).show(ui,|ui|{
+                egui::Grid::new("activity_grid").num_columns(6).spacing([14.0,4.0]).striped(true).show(ui,|ui|{
+                    for header in ["时间","请求模型","实际路由","状态","耗时","Token"]{ui.label(RichText::new(header).size(10.0).color(MUTED));}
+                    ui.end_row();
+                    for e in filtered.iter().take(2000){
+                        ui.label(RichText::new(e.at.with_timezone(&Local).format("%m-%d %H:%M:%S").to_string()).size(10.0).monospace().color(MUTED));
+                        ui.label(RichText::new(&e.requested_model).size(10.0).color(TEXT));
+                        ui.label(RichText::new(format!("{} / {}",e.provider,e.model)).size(10.0).color(BLUE)).on_hover_text(&e.detail);
+                        ui.label(RichText::new(&e.status).size(10.0).color(if e.success{GREEN}else{ORANGE})).on_hover_text(&e.detail);
+                        ui.label(RichText::new(format!("{}ms",e.latency_ms)).size(10.0).color(MUTED));
+                        ui.label(RichText::new(e.tokens.to_string()).size(10.0).color(MUTED));
+                        ui.end_row();
+                    }
+                });
+            });
+            if filtered.len()>2000{ui.label(RichText::new(format!("仅显示前 2000 条，共 {} 条匹配记录",filtered.len())).size(9.0).color(MUTED));}
+        });
+        ui.add_space(8.0);ui.label(RichText::new(format!("统计日志：{}。Token 用量取上游 usage；估算费用按供应商设置单价计算。",self.config.log_file)).size(10.0).color(MUTED));
     }
     fn settings(&mut self,ui:&mut egui::Ui){
         ui.label(RichText::new("安全与设置").size(23.0).strong().color(TEXT));ui.label(RichText::new("路由策略、请求保护、数据导入导出与费用参数").size(11.0).color(MUTED));ui.add_space(12.0);
@@ -674,8 +774,6 @@ impl App{
     }
     fn editor(&mut self,ctx:&egui::Context){let mut save=false;let mut cancel=false;let mut add_models=Vec::<(String,ModelInfo)>::new();let screen=ctx.screen_rect();let max_width=(screen.width()-24.0).max(320.0);let max_height=(screen.height()-24.0).max(240.0);egui::Window::new(if self.edit_index.is_some(){"编辑供应商"}else{"添加供应商"}).collapsible(false).resizable(true).default_width(max_width.min(560.0)).max_width(max_width).max_height(max_height).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{ui.set_min_width((max_width-32.0).min(470.0).max(260.0));egui::ScrollArea::vertical().id_source("provider_editor_form_scroll").max_height((max_height-64.0).max(160.0)).auto_shrink([false,false]).show(ui,|ui|{form(ui,"供应商名称",&mut self.edit_provider.name,"OpenAI / DeepSeek");form(ui,"Base URL",&mut self.edit_provider.base_url,"API 根地址");let protocol_before=self.edit_provider.protocol.clone();ui.horizontal_wrapped(|ui|{ui.label("上游协议");egui::ComboBox::from_id_source("upstream_protocol").selected_text(&self.edit_provider.protocol).show_ui(ui,|ui|{ui.selectable_value(&mut self.edit_provider.protocol,"OpenAI-compatible".to_owned(),"OpenAI-compatible");ui.selectable_value(&mut self.edit_provider.protocol,"Anthropic".to_owned(),"Anthropic Messages");ui.selectable_value(&mut self.edit_provider.protocol,"Gemini".to_owned(),"Google Gemini");});});if protocol_before!=self.edit_provider.protocol{match self.edit_provider.protocol.as_str(){"Anthropic"=>{if self.edit_provider.base_url.contains("openai.com"){self.edit_provider.base_url="https://api.anthropic.com".into();}self.edit_provider.chat_path="/v1/messages".into();},"Gemini"=>{if self.edit_provider.base_url.contains("openai.com")||self.edit_provider.base_url.contains("anthropic.com"){self.edit_provider.base_url="https://generativelanguage.googleapis.com/v1beta".into();}self.edit_provider.chat_path="/chat/completions".into();},_=>{if self.edit_provider.base_url.contains("anthropic.com")||self.edit_provider.base_url.contains("generativelanguage.googleapis.com"){self.edit_provider.base_url="https://api.openai.com/v1".into();}self.edit_provider.chat_path="/chat/completions".into();}}}ui.label(RichText::new(match self.edit_provider.protocol.as_str(){"Anthropic"=>"Base URL 示例：https://api.anthropic.com","Gemini"=>"Base URL 示例：https://generativelanguage.googleapis.com/v1beta",_=>"Base URL 示例：https://api.openai.com/v1"}).size(10.0).color(MUTED));form(ui,"自定义 Chat 路径",&mut self.edit_provider.chat_path,"OpenAI: /chat/completions · Anthropic 默认 /v1/messages");ui.label("上游 API Key（保存至系统凭据库）");ui.horizontal_wrapped(|ui|{ui.add(egui::TextEdit::singleline(&mut self.edit_provider.api_key).password(!self.show_key).desired_width(f32::INFINITY));ui.checkbox(&mut self.show_key,"显示");});ui.label("模型 ID（每行一个；请按供应商控制台填写）");ui.add(egui::TextEdit::multiline(&mut self.edit_models).desired_rows(4).desired_width(f32::INFINITY).hint_text("例如：deepseek-chat 或供应商提供的模型 ID"));let mut add_free=false;let free_count=self.model_catalog.iter().filter(|(_,info)|info.free).count();ui.horizontal_wrapped(|ui|{if ui.button("获取模型列表").clicked(){self.fetch_model_list();}if ui.add_enabled(free_count>0,egui::Button::new(format!("一键添加 {} 个免费模型",free_count))).clicked(){add_free=true;}ui.label(RichText::new(&self.model_fetch_status).size(10.0).color(MUTED));});if !self.model_catalog.is_empty(){egui::CollapsingHeader::new(format!("发现的模型（{}）",self.model_catalog.len())).default_open(true).show(ui,|ui|{egui::ScrollArea::vertical().max_height(160.0).show(ui,|ui|{for(id,info)in &self.model_catalog{ui.horizontal_wrapped(|ui|{let context=info.context_length.map(|n|format!("{}k ctx",n/1000)).unwrap_or_else(||"ctx 未知".into());let prices=match(info.input_price_per_million,info.output_price_per_million){(Some(i),Some(o))=>format!("${i:.4}/${o:.4} 每 1M"),_=>"价格未知".into()};ui.label(RichText::new(format!("{} · {} · {} · {} · {}",id,if info.free{"免费"}else{"付费/未知"},context,prices,info.capabilities.join("/"))).size(10.0).color(if info.free{GREEN}else{MUTED}));let already=self.edit_models.lines().any(|line|line.trim()==id.as_str());if ui.add_enabled(!already,egui::Button::new(if already{"已加入"}else{"添加"})).clicked(){add_models.push((id.clone(),info.clone()));}});}});});}if add_free{add_models.extend(self.model_catalog.iter().filter(|(_,info)|info.free).cloned());}ui.label("自定义 Header JSON");ui.add(egui::TextEdit::multiline(&mut self.edit_provider.headers_json).desired_rows(3).desired_width(f32::INFINITY));ui.horizontal_wrapped(|ui|{ui.label("认证 Header");ui.text_edit_singleline(&mut self.edit_provider.auth_header);ui.label("前缀");ui.text_edit_singleline(&mut self.edit_provider.auth_prefix);});form(ui,"HTTP/SOCKS proxy（可选）",&mut self.edit_provider.proxy_url,"http://127.0.0.1:7890");ui.horizontal_wrapped(|ui|{ui.label("输入价 / 1M");ui.add(egui::DragValue::new(&mut self.edit_provider.input_price_per_million).speed(0.0001).clamp_range(0.0..=10000.0));ui.label("输出价 / 1M");ui.add(egui::DragValue::new(&mut self.edit_provider.output_price_per_million).speed(0.0001).clamp_range(0.0..=10000.0));});ui.horizontal_wrapped(|ui|{ui.checkbox(&mut self.edit_provider.enabled,"启用供应商");ui.label("回退层级");egui::ComboBox::from_id_source("provider_fallback_tier").selected_text(tier_label(match self.edit_provider.fallback_tier.as_str(){"budget"=>1,"free"=>2,_=>0})).show_ui(ui,|ui|{ui.selectable_value(&mut self.edit_provider.fallback_tier,"primary".to_owned(),"首选层");ui.selectable_value(&mut self.edit_provider.fallback_tier,"budget".to_owned(),"经济层");ui.selectable_value(&mut self.edit_provider.fallback_tier,"free".to_owned(),"免费兜底");});});ui.horizontal_wrapped(|ui|{ui.label("本自然月 Token 额度（0=未设置）");ui.add(egui::DragValue::new(&mut self.edit_provider.monthly_token_quota).clamp_range(0..=u64::MAX));});ui.horizontal_wrapped(|ui|{if ui.button("取消").clicked(){cancel=true;}if ui.button("测试连接").clicked(){self.test_provider(self.edit_provider.clone());}if ui.button(RichText::new("保存供应商").strong()).clicked(){save=true;}});});});for(id,info)in add_models{self.append_catalog_model(&id,&info);}if save{self.save_editor();}if cancel{self.edit=false;}}
 }
-fn head(ui:&mut egui::Ui,text:&str,w:f32){ui.add_sized([w,20.0],egui::Label::new(RichText::new(text).size(10.0).color(MUTED)));}
-fn row(ui:&mut egui::Ui,e:&RouteEvent){ui.horizontal(|ui|{ui.add_sized([95.0,21.0],egui::Label::new(RichText::new(e.at.with_timezone(&Local).format("%m-%d %H:%M:%S").to_string()).size(10.0).monospace().color(MUTED)));ui.add_sized([110.0,21.0],egui::Label::new(RichText::new(&e.requested_model).size(10.0).color(TEXT)));ui.add_sized([230.0,21.0],egui::Label::new(RichText::new(format!("{} / {}",e.provider,e.model)).size(10.0).color(BLUE)));ui.add_sized([130.0,21.0],egui::Label::new(RichText::new(&e.status).size(10.0).color(if e.success{GREEN}else{ORANGE})));ui.add_sized([65.0,21.0],egui::Label::new(RichText::new(format!("{}ms",e.latency_ms)).size(10.0).color(MUTED)));ui.add_sized([65.0,21.0],egui::Label::new(RichText::new(e.tokens.to_string()).size(10.0).color(MUTED)));});}
 fn configure_fonts(ctx:&egui::Context){let mut candidates=Vec::<PathBuf>::new();#[cfg(target_os="windows")] {let root=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from(r"C:\Windows"));for name in ["msyh.ttc","msyh.ttf","simhei.ttf","simsun.ttc","simsun.ttf"]{candidates.push(root.join("Fonts").join(name));}}#[cfg(target_os="macos")] {for name in ["/System/Library/Fonts/PingFang.ttc","/System/Library/Fonts/STHeiti Light.ttc"]{candidates.push(PathBuf::from(name));}}#[cfg(target_os="linux")] {for name in ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"]{candidates.push(PathBuf::from(name));}}if let Some(path)=candidates.iter().find(|path|path.is_file()){if let Ok(data)=fs::read(path){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("cjk-fallback".to_owned(),egui::FontData::from_owned(data));for family in [egui::FontFamily::Proportional,egui::FontFamily::Monospace]{fonts.families.entry(family).or_default().push("cjk-fallback".to_owned());}ctx.set_fonts(fonts);}}}
 fn main()->eframe::Result<()>{let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1180.0,800.0]).with_min_inner_size([900.0,620.0]).with_title("LLM Router · 智能模型路由"),..Default::default()};eframe::run_native("LLM Router",options,Box::new(|cc|{configure_fonts(&cc.egui_ctx);Box::new(App::new(cc.egui_ctx.clone()))}))}
 
@@ -706,8 +804,9 @@ mod tests{
     async fn mock_ok_b()->Json<Value>{Json(json!({"id":"b","object":"chat.completion","model":"b-model","choices":[{"index":0,"message":{"role":"assistant","content":"B"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))}
     async fn mock_bad_upstream()->Response{api_response(StatusCode::BAD_REQUEST,json!({"error":{"message":"model does not support chat"}}))}
     async fn mock_slow_upstream()->Response{tokio::time::sleep(Duration::from_secs(2)).await;api_response(StatusCode::OK,json!({"choices":[{"index":0,"message":{"role":"assistant","content":"slow"},"finish_reason":"stop"}]}))}
+    async fn mock_enrichment()->Json<Value>{let content=json!({"models":[{"provider":"Target","id":"target-model","context_length":131072,"input_price_per_million":0.2,"output_price_per_million":0.8,"capabilities":["文本","工具调用"]}]}).to_string();Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20}}))}
     fn mock_upstream()->Router{Router::new().route("/chat/completions",post(mock_chat)).route("/v1/messages",post(mock_anthropic))}
-    fn mock_variants()->Router{Router::new().route("/a/chat/completions",post(mock_ok_a)).route("/b/chat/completions",post(mock_ok_b)).route("/bad/chat/completions",post(mock_bad_upstream)).route("/slow/chat/completions",post(mock_slow_upstream))}
+    fn mock_variants()->Router{Router::new().route("/a/chat/completions",post(mock_ok_a)).route("/b/chat/completions",post(mock_ok_b)).route("/bad/chat/completions",post(mock_bad_upstream)).route("/slow/chat/completions",post(mock_slow_upstream)).route("/enrich/chat/completions",post(mock_enrichment))}
     fn routed_provider(name:&str,base_url:&str,model:&str,path:&str)->Provider{let mut p=provider(name,base_url,&[model],"OpenAI-compatible");p.chat_path=path.into();p}
 
     #[tokio::test]
@@ -1024,5 +1123,121 @@ mod tests{
         assert_eq!(groups[1].len(),2);
         assert_eq!(groups[1][0].provider,"C");
         assert_eq!(groups[1][1].provider,"D");
+    }
+
+    #[test]
+    fn merge_model_info_keeps_provider_fields_and_marks_source(){
+        let mut target=ModelInfo{context_length:Some(1000),capabilities:vec!["视觉".into()],source:"provider".into(),..Default::default()};
+        let update=ModelInfo{context_length:Some(9999),input_price_per_million:Some(1.0),output_price_per_million:Some(2.0),capabilities:vec!["文本".into(),"工具调用".into()],source:"ai".into(),..Default::default()};
+        assert!(merge_model_info(&mut target,&update));
+        assert_eq!(target.context_length,Some(1000));
+        assert_eq!(target.input_price_per_million,Some(1.0));
+        assert_eq!(target.output_price_per_million,Some(2.0));
+        assert_eq!(target.capabilities,vec!["视觉".to_string()]);
+        assert_eq!(target.source,"mixed");
+        let mut empty=ModelInfo::default();
+        let update=ModelInfo{context_length:Some(128000),input_price_per_million:Some(0.0),output_price_per_million:Some(0.0),capabilities:vec!["文本".into()],source:"ai".into(),..Default::default()};
+        assert!(merge_model_info(&mut empty,&update));
+        assert_eq!(empty.source,"ai");
+        assert!(empty.free);
+        assert_eq!(empty.context_length,Some(128000));
+        assert!(!model_info_needs_enrichment(&empty));
+    }
+
+    #[test]
+    fn provider_info_overrides_ai_fields_and_keeps_the_rest(){
+        let mut target=ModelInfo{context_length:Some(1),input_price_per_million:Some(0.1),capabilities:vec!["视觉".into()],source:"ai".into(),..Default::default()};
+        let update=ModelInfo{context_length:Some(128000),capabilities:vec!["工具调用".into()],source:"provider".into(),..Default::default()};
+        assert!(merge_provider_info(&mut target,&update));
+        assert_eq!(target.context_length,Some(128000));
+        assert_eq!(target.input_price_per_million,Some(0.1));
+        assert_eq!(target.capabilities,vec!["工具调用".to_string()]);
+        assert_eq!(target.source,"mixed");
+        assert!(!merge_provider_info(&mut target,&ModelInfo::default()));
+    }
+
+    #[test]
+    fn applies_enrichment_only_to_existing_models(){
+        let mut config=config_with(vec![provider("P","http://127.0.0.1:1",&["known","other"],"OpenAI-compatible")]);
+        config.providers[0].model_info.insert("known".into(),ModelInfo{context_length:Some(1000),source:"provider".into(),..Default::default()});
+        let provider_id=config.providers[0].id.clone();
+        let updates=vec![
+            EnrichmentUpdate{provider_id:provider_id.clone(),model:"known".into(),info:ModelInfo{context_length:Some(9999),input_price_per_million:Some(1.0),output_price_per_million:Some(2.0),source:"ai".into(),..Default::default()}},
+            EnrichmentUpdate{provider_id,model:"deleted-model".into(),info:ModelInfo{context_length:Some(9999),source:"ai".into(),..Default::default()}},
+        ];
+        assert_eq!(apply_enrichment_to_config(&mut config,updates),1);
+        let info=&config.providers[0].model_info["known"];
+        assert_eq!(info.context_length,Some(1000));
+        assert_eq!(info.input_price_per_million,Some(1.0));
+        assert_eq!(info.source,"mixed");
+        assert!(!config.providers[0].model_info.contains_key("deleted-model"));
+    }
+
+    #[test]
+    fn parse_enrichment_response_handles_fences_and_aliases(){
+        let expected=vec![
+            MissingModel{provider_id:"p1".into(),provider:"OpenRouter".into(),model:"org/model:free".into(),info:ModelInfo::default()},
+            MissingModel{provider_id:"p2".into(),provider:"NVIDIA NIM".into(),model:"vendor/model".into(),info:ModelInfo::default()},
+        ];
+        let text="```json\n{\"models\":[{\"provider\":\"OpenRouter\",\"id\":\"org/model:free\",\"context_length\":\"128k\",\"input_price_per_million\":\"$0.15\",\"output_price_per_million\":0.6,\"capabilities\":[\"text\",\"vision\",\"tools\"]},{\"provider\":\"NVIDIA NIM\",\"id\":\"vendor/model\",\"context_length\":524288,\"capabilities\":[\"reasoning\"]},{\"provider\":\"Other\",\"id\":\"missing\",\"context_length\":1}]}\n```";
+        let updates=parse_enrichment_response(text,&expected).unwrap();
+        assert_eq!(updates.len(),2);
+        let openrouter=updates.iter().find(|update|update.provider_id=="p1").unwrap();
+        assert_eq!(openrouter.info.context_length,Some(128000));
+        assert_eq!(openrouter.info.input_price_per_million,Some(0.15));
+        assert_eq!(openrouter.info.output_price_per_million,Some(0.6));
+        assert_eq!(openrouter.info.capabilities,vec!["文本".to_string(),"视觉".to_string(),"工具调用".to_string()]);
+        let nvidia=updates.iter().find(|update|update.provider_id=="p2").unwrap();
+        assert_eq!(nvidia.info.context_length,Some(524288));
+        assert_eq!(nvidia.info.capabilities,vec!["推理".to_string()]);
+    }
+
+    #[test]
+    fn missing_models_detects_unknown_metadata(){
+        let mut config=config_with(vec![provider("P","http://127.0.0.1:1",&["known","unknown"],"OpenAI-compatible")]);
+        config.providers[0].model_info.insert("known".into(),ModelInfo{context_length:Some(128000),input_price_per_million:Some(0.0),output_price_per_million:Some(0.0),capabilities:vec!["视觉".into()],free:true,source:"provider".into(),..Default::default()});
+        let missing=missing_models(&config);
+        assert_eq!(missing.len(),1);
+        assert_eq!(missing[0].model,"unknown");
+    }
+
+    #[tokio::test]
+    async fn call_enrichment_parses_metadata_response(){
+        let upstream=spawn(mock_variants()).await;
+        let enricher=routed_provider("Enricher",&upstream,"enricher-model","/enrich/chat/completions");
+        let expected=vec![MissingModel{provider_id:"p1".into(),provider:"Target".into(),model:"target-model".into(),info:ModelInfo::default()}];
+        let updates=call_enrichment(&enricher,"enricher-model",&expected).await.unwrap();
+        assert_eq!(updates.len(),1);
+        assert_eq!(updates[0].provider_id,"p1");
+        assert_eq!(updates[0].model,"target-model");
+        assert_eq!(updates[0].info.context_length,Some(131072));
+        assert_eq!(updates[0].info.input_price_per_million,Some(0.2));
+        assert_eq!(updates[0].info.output_price_per_million,Some(0.8));
+        assert_eq!(updates[0].info.capabilities,vec!["文本".to_string(),"工具调用".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn enrich_missing_uses_candidate_and_reports_updates(){
+        let upstream=spawn(mock_variants()).await;
+        let enricher=routed_provider("Enricher",&upstream,"enricher-model","/enrich/chat/completions");
+        let missing=vec![MissingModel{provider_id:"p1".into(),provider:"Target".into(),model:"target-model".into(),info:ModelInfo::default()}];
+        let outcome=enrich_missing(missing,vec![(enricher,"enricher-model".into())]).await.unwrap();
+        assert_eq!(outcome.total,1);
+        assert_eq!(outcome.unresolved,0);
+        assert_eq!(outcome.used,"Enricher/enricher-model");
+        assert_eq!(outcome.updates.len(),1);
+        assert_eq!(outcome.updates[0].provider_id,"p1");
+    }
+
+    #[test]
+    fn enrichment_candidates_skip_cooling_providers(){
+        let config=config_with(vec![provider("A","http://127.0.0.1:1",&["a1"],"OpenAI-compatible"),provider("B","http://127.0.0.1:1",&["b1"],"OpenAI-compatible")]);
+        let mut metrics=Metrics::default();
+        metrics.events.push(RouteEvent{at:Utc::now(),provider:"A".into(),model:"a1".into(),success:false,..Default::default()});
+        let mut cooling=std::collections::HashSet::new();cooling.insert("B".into());
+        let candidates=enrichment_candidates(&config,&metrics,&cooling);
+        assert_eq!(candidates.len(),1);
+        assert_eq!(candidates[0].0.name,"A");
+        assert_eq!(candidates[0].1,"a1");
     }
 }
