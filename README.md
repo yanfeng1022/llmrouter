@@ -12,6 +12,10 @@ cargo run --release
 
 内置模板共 20 个：OpenAI、Anthropic、Google Gemini（原生及 OpenAI-compatible）、DeepSeek、OpenRouter、NVIDIA NIM、MiniMax、ModelScope、智谱 BigModel Coding、Kimi Coding、AIHubMix、Agnes AI Hub、阿里云百炼、SiliconFlow、Groq、Mistral AI、xAI Grok、Together AI、Fireworks AI。第三方 Base URL 和协议可能随服务商更新，请以服务商文档为准。
 
+## 总览面板
+
+总览可按「今日 / 24 小时 / 7 天 / 30 天 / 全部」筛选，显示客户端请求、输入 Token、缓存 Token、输出 Token 和估算费用。路由拓扑展示启用供应商的活跃度、健康度、Token 流向与平均耗时；最近请求按一次客户端调用聚合，展示回退链路中每个供应商/模型的耗时与状态；模型用量表按供应商/模型汇总尝试、成功、Token、缓存、平均耗时和最近使用时间。范围统计基于内存保留的最近 5000 次上游尝试，「全部」的顶部卡片使用持久化累计值。
+
 ## 本地 API
 
 - `GET /health`：本地服务健康状态

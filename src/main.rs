@@ -31,9 +31,53 @@ fn builtin_providers()->Vec<Provider>{[
 ].into_iter().map(|(name,base_url,protocol,chat_path)|Provider{name:name.into(),base_url:base_url.into(),models:Vec::new(),protocol:protocol.into(),chat_path:chat_path.into(),..Provider::default()}).collect()}
 #[derive(Clone,Serialize,Deserialize)]#[serde(default)]struct Config{listen_port:u16,providers:Vec<Provider>,#[serde(skip)]local_api_key:String,timeout_secs:u64,max_retries:u8,max_body_bytes:usize,rpm_limit:u32,max_concurrent:usize,allowed_models:Vec<String>,forward_headers:Vec<String>,model_aliases:BTreeMap<String,Vec<String>>,model_pool_order:Vec<String>,auto_sort_models:bool,routing_strategy:String,compact_json_tool_results:bool,log_file:String,cost_enabled:bool,start_service_on_launch:bool,start_at_login:bool,minimize_to_tray:bool}
 impl Default for Config{fn default()->Self{Self{listen_port:8080,providers:vec![Provider{name:"OpenAI 示例（需配置 Key）".into(),models:vec!["gpt-4o-mini".into()],..Default::default()},Provider{name:"备用供应商示例（需修改地址/Key）".into(),base_url:"https://api.deepseek.com/v1".into(),models:vec!["deepseek-chat".into()],..Default::default()}],local_api_key:String::new(),timeout_secs:120,max_retries:0,max_body_bytes:2*1024*1024,rpm_limit:0,max_concurrent:16,allowed_models:vec![],forward_headers:vec![],model_aliases:BTreeMap::new(),model_pool_order:vec![],auto_sort_models:false,routing_strategy:"balanced".into(),compact_json_tool_results:false,log_file:"llmrouter-events.jsonl".into(),cost_enabled:true,start_service_on_launch:false,start_at_login:false,minimize_to_tray:true}}}
-#[derive(Clone,Serialize,Deserialize)]#[serde(default)]struct RouteEvent{at:DateTime<Utc>,requested_model:String,provider:String,model:String,status:String,latency_ms:u64,tokens:u64,input_tokens:u64,output_tokens:u64,cost_usd:f64,attempt:u32,new_request:bool,success:bool,fallback:bool,detail:String}
-impl Default for RouteEvent{fn default()->Self{Self{at:Utc::now(),requested_model:String::new(),provider:String::new(),model:String::new(),status:String::new(),latency_ms:0,tokens:0,input_tokens:0,output_tokens:0,cost_usd:0.0,attempt:0,new_request:false,success:false,fallback:false,detail:String::new()}}}
-#[derive(Default,Clone)]struct Metrics{requests:u64,successful:u64,failed_attempts:u64,fallbacks:u64,input_tokens:u64,output_tokens:u64,cost_usd:f64,monthly_tokens_by_provider:HashMap<String,u64>,events:Vec<RouteEvent>}
+#[derive(Clone,Serialize,Deserialize)]#[serde(default)]struct RouteEvent{at:DateTime<Utc>,request_id:String,requested_model:String,provider:String,model:String,status:String,latency_ms:u64,tokens:u64,input_tokens:u64,output_tokens:u64,cached_tokens:u64,cost_usd:f64,attempt:u32,new_request:bool,success:bool,fallback:bool,detail:String}
+impl Default for RouteEvent{fn default()->Self{Self{at:Utc::now(),request_id:String::new(),requested_model:String::new(),provider:String::new(),model:String::new(),status:String::new(),latency_ms:0,tokens:0,input_tokens:0,output_tokens:0,cached_tokens:0,cost_usd:0.0,attempt:0,new_request:false,success:false,fallback:false,detail:String::new()}}}
+#[derive(Default,Clone)]struct Metrics{requests:u64,successful:u64,failed_attempts:u64,fallbacks:u64,input_tokens:u64,output_tokens:u64,cached_tokens:u64,cost_usd:f64,monthly_tokens_by_provider:HashMap<String,u64>,events:Vec<RouteEvent>}
+#[derive(Clone,Copy,PartialEq,Eq)]enum TimeRange{Today,H24,D7,D30,All}
+impl Default for TimeRange{fn default()->Self{Self::Today}}
+impl TimeRange{
+ fn label(self)->&'static str{match self{Self::Today=>"今日",Self::H24=>"24 小时",Self::D7=>"7 天",Self::D30=>"30 天",Self::All=>"全部"}}
+ fn contains(self,at:&DateTime<Utc>)->bool{match self{Self::All=>true,Self::Today=>at.with_timezone(&Local).date_naive()==Local::now().date_naive(),Self::H24=>*at>=Utc::now()-chrono::Duration::hours(24),Self::D7=>*at>=Utc::now()-chrono::Duration::days(7),Self::D30=>*at>=Utc::now()-chrono::Duration::days(30)}}
+}
+#[derive(Clone,Default)]struct UsageAgg{attempts:u64,requests:u64,successes:u64,input:u64,output:u64,cached:u64,cost:f64,latency_sum:u64,latency_n:u64,last:Option<DateTime<Utc>>}
+impl UsageAgg{
+ fn add(&mut self,event:&RouteEvent){self.attempts+=1;self.cost+=event.cost_usd;if event.new_request{self.requests+=1;}if event.success{self.successes+=1;self.input+=event.input_tokens;self.output+=event.output_tokens;self.cached+=event.cached_tokens;self.latency_sum+=event.latency_ms;self.latency_n+=1;}if self.last.map(|last|event.at>last).unwrap_or(true){self.last=Some(event.at);}}
+ fn avg_latency(&self)->Option<u64>{if self.latency_n==0{None}else{Some(self.latency_sum/self.latency_n)}}
+}
+fn usage_color(agg:&UsageAgg)->Color32{if agg.attempts==0{MUTED}else{let health=agg.successes as f32/agg.attempts as f32;if health>=0.9{GREEN}else if health>=0.5{ORANGE}else{RED}}}
+#[derive(Clone,Default)]struct UsageSnapshot{requests:u64,attempts:u64,successes:u64,failures:u64,fallbacks:u64,input:u64,output:u64,cached:u64,cost:f64,providers:HashMap<String,UsageAgg>,models:HashMap<(String,String),UsageAgg>}
+fn usage_snapshot(metrics:&Metrics,range:TimeRange)->UsageSnapshot{
+ let mut snapshot=UsageSnapshot::default();
+ if range==TimeRange::All{snapshot.requests=metrics.requests;snapshot.successes=metrics.successful;snapshot.failures=metrics.failed_attempts;snapshot.fallbacks=metrics.fallbacks;snapshot.input=metrics.input_tokens;snapshot.output=metrics.output_tokens;snapshot.cached=metrics.cached_tokens;snapshot.cost=metrics.cost_usd;}
+ for event in metrics.events.iter().filter(|event|range.contains(&event.at)){
+  if range!=TimeRange::All{snapshot.attempts+=1;if event.new_request{snapshot.requests+=1;}if event.success{snapshot.successes+=1;snapshot.input+=event.input_tokens;snapshot.output+=event.output_tokens;snapshot.cached+=event.cached_tokens;snapshot.cost+=event.cost_usd;}else{snapshot.failures+=1;}if event.fallback{snapshot.fallbacks+=1;}}
+  snapshot.providers.entry(event.provider.clone()).or_default().add(event);
+  snapshot.models.entry((event.provider.clone(),event.model.clone())).or_default().add(event);
+ }
+ if range==TimeRange::All{snapshot.attempts=metrics.successful.saturating_add(metrics.failed_attempts);}
+ snapshot
+}
+fn request_groups<'a>(metrics:&'a Metrics,range:TimeRange)->Vec<Vec<&'a RouteEvent>>{
+ let mut current_legacy:Option<String>=None;
+ let mut by_key:HashMap<String,Vec<&RouteEvent>>=HashMap::new();
+ let mut order:Vec<String>=Vec::new();
+ for(position,event)in metrics.events.iter().enumerate().rev(){
+  if !range.contains(&event.at){continue;}
+  let key=if !event.request_id.is_empty(){format!("id:{}",event.request_id)}else if event.new_request{let key=format!("legacy:{position}");current_legacy=Some(key.clone());key}else{current_legacy.clone().unwrap_or_else(||format!("legacy-solo:{position}"))};
+  if !by_key.contains_key(&key){order.push(key.clone());}
+  by_key.entry(key).or_default().push(event);
+ }
+ let mut groups:Vec<Vec<&RouteEvent>>=order.into_iter().filter_map(|key|by_key.remove(&key)).collect();
+ groups.sort_by(|a,b|b.last().map(|event|event.at).cmp(&a.last().map(|event|event.at)));
+ groups
+}
+fn fmt_count(value:u64)->String{let digits=value.to_string();let mut out=String::with_capacity(digits.len()+digits.len()/3);for(i,ch)in digits.chars().enumerate(){if i>0&&(digits.len()-i)%3==0{out.push(',');}out.push(ch);}out}
+fn fmt_compact(value:u64)->String{let one=|value:f64|{let text=format!("{value:.1}");text.trim_end_matches(".0").to_string()};match value{0..=999=>value.to_string(),1_000..=999_999=>format!("{}k",one(value as f64/1000.0)),1_000_000..=999_999_999=>format!("{}M",one(value as f64/1_000_000.0)),_=>format!("{}B",one(value as f64/1_000_000_000.0))}}
+fn fmt_cost(value:f64)->String{if value>=0.01{format!("${value:.2}")}else if value>0.0{format!("${value:.4}")}else{"$0".into()}}
+fn fmt_duration(ms:u64)->String{if ms>=10_000{format!("{:.1}s",ms as f64/1000.0)}else if ms>=1000{format!("{:.2}s",ms as f64/1000.0)}else{format!("{ms}ms")}}
+fn time_ago(at:DateTime<Utc>)->String{let seconds=(Utc::now()-at).num_seconds().max(0);if seconds<60{format!("{seconds} 秒前")}else if seconds<3600{format!("{} 分钟前",seconds/60)}else if seconds<86400{format!("{} 小时前",seconds/3600)}else{format!("{} 天前",seconds/86400)}}
+fn truncate_text(text:&str,max:usize)->String{let mut chars=text.chars();let mut out=chars.by_ref().take(max).collect::<String>();if chars.next().is_some(){out.push('…');}out}
 #[derive(Clone)]struct Shared{config:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLock<Metrics>>,active:Arc<AtomicUsize>,request_times:Arc<Mutex<VecDeque<Instant>>>,circuit:Arc<Mutex<HashMap<String,(u32,Instant)>>>,clients:Arc<Mutex<HashMap<String,(String,Client)>>>,port:u16}
 fn api_response(status:StatusCode,value:Value)->Response{(status,Json(value)).into_response()}
 fn with_route_headers(mut builder:axum::http::response::Builder,p:&Provider,model:&str,strategy:&str,latency:u64)->axum::http::response::Builder{let provider=url::form_urlencoded::byte_serialize(p.name.as_bytes()).collect::<String>();let model=url::form_urlencoded::byte_serialize(model.as_bytes()).collect::<String>();let route=format!("{provider}/{model}");for(name,value)in[("x-routed-via",route),("x-routing-strategy",strategy.to_owned()),("x-upstream-latency-ms",latency.to_string())]{if let Ok(value)=HeaderValue::from_str(&value){builder=builder.header(name,value);}}builder}
@@ -41,10 +85,10 @@ fn authorized(headers:&HeaderMap,expected:&str)->bool{if expected.is_empty(){ret
 fn compact_json_tool_results(payload:&mut Value){if let Some(messages)=payload.get_mut("messages").and_then(Value::as_array_mut){for message in messages{let role=message.get("role").and_then(Value::as_str).unwrap_or("");if role!="tool"&&role!="function"{continue;}if let Some(content)=message.get_mut("content").and_then(|value|value.as_str().map(str::to_owned)){if let Ok(value)=serde_json::from_str::<Value>(&content){let compact=value.to_string();if compact.len()<content.len(){message["content"]=Value::String(compact);}}}}}}
 async fn health(State(s):State<Shared>)->Json<Value>{let c=s.config.read().await;let m=s.metrics.read().await;Json(json!({"status":"ok","port":s.port,"providers":c.providers.iter().filter(|p|p.enabled).count(),"requests":m.requests,"successes":m.successful}))}
 async fn model_list(State(s):State<Shared>,headers:HeaderMap)->Response{let c=s.config.read().await;if !authorized(&headers,&c.local_api_key){return api_response(StatusCode::UNAUTHORIZED,json!({"error":{"message":"Invalid local API key"}}));}let mut ids=std::collections::BTreeSet::new();for p in c.providers.iter().filter(|p|p.enabled){for m in &p.models{ids.insert(m.clone());}}for name in c.model_aliases.keys(){ids.insert(name.clone());}ids.insert("auto".into());if !c.allowed_models.is_empty(){ids.retain(|m|c.allowed_models.contains(m));}let data:Vec<Value>=ids.into_iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"llmrouter"})).collect();(StatusCode::OK,Json(json!({"object":"list","data":data}))).into_response()}
-fn ev(requested:&str,p:&str,m:&str,status:&str,latency:u64,input:u64,output:u64,attempt:u32,detail:&str)->RouteEvent{RouteEvent{at:Utc::now(),requested_model:requested.into(),provider:p.into(),model:m.into(),status:status.into(),latency_ms:latency,tokens:input+output,input_tokens:input,output_tokens:output,cost_usd:0.0,attempt,new_request:false,success:false,fallback:false,detail:detail.into()}}
+fn ev(request_id:&str,requested:&str,p:&str,m:&str,status:&str,latency:u64,input:u64,output:u64,cached:u64,attempt:u32,detail:&str)->RouteEvent{RouteEvent{at:Utc::now(),request_id:request_id.into(),requested_model:requested.into(),provider:p.into(),model:m.into(),status:status.into(),latency_ms:latency,tokens:input+output,input_tokens:input,output_tokens:output,cached_tokens:cached,cost_usd:0.0,attempt,new_request:false,success:false,fallback:false,detail:detail.into()}}
 fn provider_cooling(circuit:&Arc<Mutex<HashMap<String,(u32,Instant)>>>,name:&str)->bool{let guard=circuit.lock().unwrap_or_else(|x|x.into_inner());guard.get(name).map(|(count,since)|*count>=3&&since.elapsed()<Duration::from_secs(30)).unwrap_or(false)}
 fn trips_circuit(status:&str)->bool{status.starts_with("连接失败")||status.starts_with("上游失败")||status.starts_with("上游拒绝")||status.starts_with("读取响应失败")}
-async fn record(s:&Shared,mut e:RouteEvent,success:bool,fallback:bool,new_request:bool){e.success=success;e.fallback=fallback;e.new_request=new_request;if success{let cfg=s.config.read().await;if cfg.cost_enabled{if let Some(p)=cfg.providers.iter().find(|p|p.name==e.provider){let info=p.model_info.get(&e.model);let input=info.and_then(|i|i.input_price_per_million).unwrap_or(p.input_price_per_million);let output=info.and_then(|i|i.output_price_per_million).unwrap_or(p.output_price_per_million);e.cost_usd=e.input_tokens as f64*input/1_000_000.0+e.output_tokens as f64*output/1_000_000.0;}}}{let mut cb=s.circuit.lock().unwrap_or_else(|x|x.into_inner());if success{cb.remove(&e.provider);}else if trips_circuit(&e.status){let v=cb.entry(e.provider.clone()).or_insert((0,Instant::now()));v.0+=1;if v.0>=3{v.1=Instant::now();}}}let path=s.config.read().await.log_file.clone();if let Ok(mut f)=tokio::fs::OpenOptions::new().create(true).append(true).open(path).await{if let Ok(mut line)=serde_json::to_vec(&e){line.push(b'\n');let _=tokio::io::AsyncWriteExt::write_all(&mut f,&line).await;}}let mut m=s.metrics.write().await;if new_request{m.requests+=1;}if success{m.successful+=1;m.input_tokens+=e.input_tokens;m.output_tokens+=e.output_tokens;m.cost_usd+=e.cost_usd;if is_current_month(&e.at){let used=m.monthly_tokens_by_provider.entry(e.provider.clone()).or_default();*used=used.saturating_add(e.tokens);}}else{m.failed_attempts+=1;}if fallback{m.fallbacks+=1;}m.events.insert(0,e);m.events.truncate(5000);}
+async fn record(s:&Shared,mut e:RouteEvent,success:bool,fallback:bool,new_request:bool){e.success=success;e.fallback=fallback;e.new_request=new_request;if success{let cfg=s.config.read().await;if cfg.cost_enabled{if let Some(p)=cfg.providers.iter().find(|p|p.name==e.provider){let info=p.model_info.get(&e.model);let input=info.and_then(|i|i.input_price_per_million).unwrap_or(p.input_price_per_million);let output=info.and_then(|i|i.output_price_per_million).unwrap_or(p.output_price_per_million);e.cost_usd=e.input_tokens as f64*input/1_000_000.0+e.output_tokens as f64*output/1_000_000.0;}}}{let mut cb=s.circuit.lock().unwrap_or_else(|x|x.into_inner());if success{cb.remove(&e.provider);}else if trips_circuit(&e.status){let v=cb.entry(e.provider.clone()).or_insert((0,Instant::now()));v.0+=1;if v.0>=3{v.1=Instant::now();}}}let path=s.config.read().await.log_file.clone();if let Ok(mut f)=tokio::fs::OpenOptions::new().create(true).append(true).open(path).await{if let Ok(mut line)=serde_json::to_vec(&e){line.push(b'\n');let _=tokio::io::AsyncWriteExt::write_all(&mut f,&line).await;}}let mut m=s.metrics.write().await;if new_request{m.requests+=1;}if success{m.successful+=1;m.input_tokens+=e.input_tokens;m.output_tokens+=e.output_tokens;m.cached_tokens+=e.cached_tokens;m.cost_usd+=e.cost_usd;if is_current_month(&e.at){let used=m.monthly_tokens_by_provider.entry(e.provider.clone()).or_default();*used=used.saturating_add(e.tokens);}}else{m.failed_attempts+=1;}if fallback{m.fallbacks+=1;}m.events.insert(0,e);m.events.truncate(5000);}
 fn endpoint(base:&str,path:&str)->String{format!("{}{}",base.trim_end_matches('/'),if path.starts_with('/') {path.to_owned()}else{format!("/{path}")})}
 fn build_client(p:&Provider)->Client{let mut b=Client::builder().tcp_nodelay(true).connect_timeout(Duration::from_secs(15)).pool_idle_timeout(Duration::from_secs(90)).pool_max_idle_per_host(16);if !p.proxy_url.trim().is_empty(){if let Ok(proxy)=reqwest::Proxy::all(&p.proxy_url){b=b.proxy(proxy);}}b.build().unwrap_or_else(|_|Client::new())}
 fn client_for(s:&Shared,p:&Provider)->Client{let mut clients=s.clients.lock().unwrap_or_else(|e|e.into_inner());if let Some((proxy,client))=clients.get(&p.id){if proxy==&p.proxy_url{return client.clone();}}let client=build_client(p);clients.insert(p.id.clone(),(p.proxy_url.clone(),client.clone()));client}
@@ -146,9 +190,10 @@ fn normalize_response(protocol:&str,model:&str,raw:&[u8])->Vec<u8>{
    let finish=if has_tools{"tool_calls".to_owned()}else{openai_finish_reason(v.get("stop_reason").and_then(Value::as_str).unwrap_or("stop"))};
    let input=v.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0).saturating_add(v.pointer("/usage/cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0)).saturating_add(v.pointer("/usage/cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0));
    let output=v.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
+   let cached=v.pointer("/usage/cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
    let mut message=json!({"role":"assistant","content":if text.is_empty(){Value::Null}else{json!(text)}});
    if !tool_calls.is_empty(){message["tool_calls"]=json!(tool_calls);}
-   json!({"id":v.get("id").cloned().unwrap_or(json!("chatcmpl-router")),"object":"chat.completion","created":Utc::now().timestamp(),"model":v.get("model").cloned().unwrap_or(json!(model)),"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":{"prompt_tokens":input,"completion_tokens":output,"total_tokens":input.saturating_add(output)}})
+   json!({"id":v.get("id").cloned().unwrap_or(json!("chatcmpl-router")),"object":"chat.completion","created":Utc::now().timestamp(),"model":v.get("model").cloned().unwrap_or(json!(model)),"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":{"prompt_tokens":input,"completion_tokens":output,"total_tokens":input.saturating_add(output),"prompt_tokens_details":{"cached_tokens":cached}}})
   },
   "Gemini"=>{
    let c=v.pointer("/candidates/0");
@@ -162,19 +207,20 @@ fn normalize_response(protocol:&str,model:&str,raw:&[u8])->Vec<u8>{
    let usage=v.get("usageMetadata");
    let input=usage.and_then(|u|u.get("promptTokenCount")).and_then(Value::as_u64).unwrap_or(0);
    let output=usage.and_then(|u|u.get("candidatesTokenCount")).and_then(Value::as_u64).unwrap_or(0);
-   json!({"id":format!("chatcmpl-{}",uuid::Uuid::new_v4()),"object":"chat.completion","created":Utc::now().timestamp(),"model":model,"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":{"prompt_tokens":input,"completion_tokens":output,"total_tokens":input.saturating_add(output)}})
+   let cached=usage.and_then(|u|u.get("cachedContentTokenCount")).and_then(Value::as_u64).unwrap_or(0);
+   json!({"id":format!("chatcmpl-{}",uuid::Uuid::new_v4()),"object":"chat.completion","created":Utc::now().timestamp(),"model":model,"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":{"prompt_tokens":input,"completion_tokens":output,"total_tokens":input.saturating_add(output),"prompt_tokens_details":{"cached_tokens":cached}}})
   },
   _=>return raw.to_vec()
  };serde_json::to_vec(&out).unwrap_or_else(|_|raw.to_vec())
 }
-#[derive(Default)]struct StreamState{input_tokens:u64,output_tokens:u64,done:bool,tool_calls:u64,blocks:HashMap<u64,u64>}
+#[derive(Default)]struct StreamState{input_tokens:u64,output_tokens:u64,cached_tokens:u64,done:bool,tool_calls:u64,blocks:HashMap<u64,u64>}
 fn openai_stream_line(protocol:&str,line:&[u8],id:&str,model:&str,state:&mut StreamState)->Vec<u8>{
  let text=match std::str::from_utf8(line){Ok(v)=>v,Err(_)=>return line.to_vec()};
  if protocol=="OpenAI-compatible"{
   if let Some(data)=text.trim().strip_prefix("data:"){
    let data=data.trim();
    if data=="[DONE]"{state.done=true;return line.to_vec();}
-   if let Ok(v)=serde_json::from_str::<Value>(data){if let Some(usage)=v.get("usage"){state.input_tokens=state.input_tokens.max(usage.pointer("/prompt_tokens").and_then(Value::as_u64).unwrap_or(0));state.output_tokens=state.output_tokens.max(usage.pointer("/completion_tokens").and_then(Value::as_u64).unwrap_or(0));}}
+   if let Ok(v)=serde_json::from_str::<Value>(data){if let Some(usage)=v.get("usage"){state.input_tokens=state.input_tokens.max(usage.pointer("/prompt_tokens").and_then(Value::as_u64).unwrap_or(0));state.output_tokens=state.output_tokens.max(usage.pointer("/completion_tokens").and_then(Value::as_u64).unwrap_or(0));state.cached_tokens=state.cached_tokens.max(usage.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0));}}
   }
   return line.to_vec();
  }
@@ -183,13 +229,13 @@ fn openai_stream_line(protocol:&str,line:&[u8],id:&str,model:&str,state:&mut Str
  let Ok(v)=serde_json::from_str::<Value>(data)else{return Vec::new()};
  let mut chunks:Vec<Value>=Vec::new();
  if protocol=="Anthropic"{match v.get("type").and_then(Value::as_str).unwrap_or(""){
-  "message_start"=>{if let Some(usage)=v.pointer("/message/usage"){state.input_tokens=usage.pointer("/input_tokens").and_then(Value::as_u64).unwrap_or(0).saturating_add(usage.pointer("/cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0)).saturating_add(usage.pointer("/cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0));state.output_tokens=usage.pointer("/output_tokens").and_then(Value::as_u64).unwrap_or(0);}},
+  "message_start"=>{if let Some(usage)=v.pointer("/message/usage"){state.input_tokens=usage.pointer("/input_tokens").and_then(Value::as_u64).unwrap_or(0).saturating_add(usage.pointer("/cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0)).saturating_add(usage.pointer("/cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0));state.output_tokens=usage.pointer("/output_tokens").and_then(Value::as_u64).unwrap_or(0);state.cached_tokens=state.cached_tokens.max(usage.pointer("/cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0));}},
   "content_block_start"=>{if v.pointer("/content_block/type").and_then(Value::as_str)==Some("tool_use"){let index=v.get("index").and_then(Value::as_u64).unwrap_or(0);let tool_index=state.tool_calls;state.tool_calls+=1;state.blocks.insert(index,tool_index);chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":tool_index,"id":v.pointer("/content_block/id"),"type":"function","function":{"name":v.pointer("/content_block/name"),"arguments":""}}]},"finish_reason":null}]}));}},
   "content_block_delta"=>{let index=v.get("index").and_then(Value::as_u64).unwrap_or(0);if let Some(t)=v.pointer("/delta/text").and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]}));}else if let Some(partial)=v.pointer("/delta/partial_json").and_then(Value::as_str){let tool_index=state.blocks.get(&index).copied().unwrap_or(0);chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":tool_index,"function":{"arguments":partial}}]},"finish_reason":null}]}));}},
   "message_delta"=>{state.output_tokens=state.output_tokens.max(v.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0));chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{},"finish_reason":openai_finish_reason(v.pointer("/delta/stop_reason").and_then(Value::as_str).unwrap_or("stop"))}]}));},
   "message_stop"=>state.done=true,_=>{}
  }}else{
-  state.input_tokens=state.input_tokens.max(v.pointer("/usageMetadata/promptTokenCount").and_then(Value::as_u64).unwrap_or(0));state.output_tokens=state.output_tokens.max(v.pointer("/usageMetadata/candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0));let candidate=v.pointer("/candidates/0");if let Some(parts)=candidate.and_then(|x|x.pointer("/content/parts")).and_then(Value::as_array){for part in parts{if let Some(t)=part.get("text").and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]}));}if let Some(call)=part.get("functionCall"){let tool_index=state.tool_calls;state.tool_calls+=1;chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":tool_index,"id":format!("call_{tool_index}"),"type":"function","function":{"name":call.get("name"),"arguments":call.get("args").map(Value::to_string).unwrap_or_else(||"{}".into())}}]},"finish_reason":null}]}));}}}if let Some(reason)=candidate.and_then(|x|x.get("finishReason")).and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{},"finish_reason":openai_finish_reason(reason)}]}));}
+  state.input_tokens=state.input_tokens.max(v.pointer("/usageMetadata/promptTokenCount").and_then(Value::as_u64).unwrap_or(0));state.output_tokens=state.output_tokens.max(v.pointer("/usageMetadata/candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0));state.cached_tokens=state.cached_tokens.max(v.pointer("/usageMetadata/cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0));let candidate=v.pointer("/candidates/0");if let Some(parts)=candidate.and_then(|x|x.pointer("/content/parts")).and_then(Value::as_array){for part in parts{if let Some(t)=part.get("text").and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]}));}if let Some(call)=part.get("functionCall"){let tool_index=state.tool_calls;state.tool_calls+=1;chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"tool_calls":[{"index":tool_index,"id":format!("call_{tool_index}"),"type":"function","function":{"name":call.get("name"),"arguments":call.get("args").map(Value::to_string).unwrap_or_else(||"{}".into())}}]},"finish_reason":null}]}));}}}if let Some(reason)=candidate.and_then(|x|x.get("finishReason")).and_then(Value::as_str){chunks.push(json!({"id":id,"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{},"finish_reason":openai_finish_reason(reason)}]}));}
  }
  let mut bytes=Vec::new();for chunk in chunks{bytes.extend_from_slice(format!("data: {}\n\n",chunk).as_bytes());}if state.done{bytes.extend_from_slice(b"data: [DONE]\n\n");}bytes
 }
@@ -204,6 +250,7 @@ async fn chat(State(s):State<Shared>,headers:HeaderMap,body:axum::body::Bytes)->
  if !payload.get("messages").map(Value::is_array).unwrap_or(false){return api_response(StatusCode::BAD_REQUEST,json!({"error":{"message":"messages must be an array"}}));}
  if c.compact_json_tool_results{compact_json_tool_results(&mut payload);}
  let requested=payload.get("model").and_then(Value::as_str).unwrap_or("auto").to_string();
+ let request_id=uuid::Uuid::new_v4().to_string();
  let auto_request=(requested=="auto"||requested=="router-auto")&&!c.model_aliases.contains_key(&requested);
  if !c.allowed_models.is_empty()&&!c.allowed_models.contains(&requested){return api_response(StatusCode::FORBIDDEN,json!({"error":{"message":"Model is not allowed"}}));}
  if c.rpm_limit>0{let mut q=s.request_times.lock().unwrap_or_else(|x|x.into_inner());let now=Instant::now();while q.front().map(|t|now.duration_since(*t)>=Duration::from_secs(60)).unwrap_or(false){q.pop_front();}if q.len()>=c.rpm_limit as usize{return api_response(StatusCode::TOO_MANY_REQUESTS,json!({"error":{"message":"Rate limit exceeded"}}));}q.push_back(now);}if !take_slot(&s.active,c.max_concurrent){return api_response(StatusCode::TOO_MANY_REQUESTS,json!({"error":{"message":"Concurrency limit reached"}}));}let slot=Slot(s.active.clone());
@@ -215,19 +262,19 @@ async fn chat(State(s):State<Shared>,headers:HeaderMap,body:axum::body::Bytes)->
  let mut last_error:Option<(StatusCode,axum::body::Bytes)>=None;
  for(idx,(p,model))in candidates.iter().enumerate(){let cooling=provider_cooling(&s.circuit,&p.name);if cooling&&idx+1<candidates.len(){continue;}let is_first=idx==first_active;
   for attempt in 0..=c.max_retries{payload["model"]=json!(model);let client=client_for(&s,p);let streaming=payload.get("stream").and_then(Value::as_bool).unwrap_or(false);let upstream_payload=protocol_payload(p,model,&payload);let url=protocol_url(p,model,streaming);let timeout=Duration::from_secs(c.timeout_secs.clamp(1,600));let mut req=client.post(url).json(&upstream_payload);if !streaming{req=req.timeout(timeout);}for name in &c.forward_headers{if let Ok(h)=header::HeaderName::from_bytes(name.as_bytes()){if let Some(v)=headers.get(&h){req=req.header(h,v.clone());}}}let req=protocol_headers(p,req);let start=Instant::now();
-   let response=if auto_request{let attempt_timeout=Duration::from_secs(c.timeout_secs.clamp(1,20));match tokio::time::timeout(attempt_timeout,req.send()).await{Ok(response)=>response,Err(_)=>{let will_retry=attempt<c.max_retries;let label=if will_retry{"上游失败 · 重试"}else{"上游失败"};record(&s,ev(&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,attempt as u32,"等待上游响应头超时"),false,idx>first_active,is_first&&attempt==0).await;if will_retry{tokio::time::sleep(Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5)))).await;continue;}break;}}}else{req.send().await};
+   let response=if auto_request{let attempt_timeout=Duration::from_secs(c.timeout_secs.clamp(1,20));match tokio::time::timeout(attempt_timeout,req.send()).await{Ok(response)=>response,Err(_)=>{let will_retry=attempt<c.max_retries;let label=if will_retry{"上游失败 · 重试"}else{"上游失败"};record(&s,ev(&request_id,&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,0,attempt as u32,"等待上游响应头超时"),false,idx>first_active,is_first&&attempt==0).await;if will_retry{tokio::time::sleep(Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5)))).await;continue;}break;}}}else{req.send().await};
    match response{
     Ok(up)=>{let status=up.status();if status.is_success(){if streaming{
      let mut rb=Response::builder().status(status);if p.protocol=="OpenAI-compatible"{for h in [header::CONTENT_TYPE,header::CACHE_CONTROL]{if let Some(v)=up.headers().get(&h){rb=rb.header(h,v.clone());}}}else{rb=rb.header(header::CONTENT_TYPE,"text/event-stream");}rb=rb.header(header::CACHE_CONTROL,"no-cache, no-transform").header("x-accel-buffering","no");
-     let s2=s.clone();let pn=p.name.clone();let mn=model.clone();let rm=requested.clone();let proto=p.protocol.clone();let fallback=idx>first_active;let first=is_first&&attempt==0;let latency=start.elapsed().as_millis()as u64;let id=format!("chatcmpl-{}",uuid::Uuid::new_v4());let idle=Duration::from_secs(c.timeout_secs.clamp(1,600));let slot_guard=slot;let mut upstream=up.bytes_stream();
+     let s2=s.clone();let pn=p.name.clone();let mn=model.clone();let rm=requested.clone();let rid=request_id.clone();let proto=p.protocol.clone();let fallback=idx>first_active;let first=is_first&&attempt==0;let latency=start.elapsed().as_millis()as u64;let id=format!("chatcmpl-{}",uuid::Uuid::new_v4());let idle=Duration::from_secs(c.timeout_secs.clamp(1,600));let slot_guard=slot;let mut upstream=up.bytes_stream();
      let stream=async_stream::stream!{
       let mut buffer=Vec::<u8>::new();let mut state=StreamState::default();
       loop{
        let chunk=match tokio::time::timeout(idle,upstream.next()).await{
-        Err(_)=>{record(&s2,ev(&rm,&pn,&mn,"读取响应失败",latency,state.input_tokens,state.output_tokens,0,"SSE 空闲超时"),false,fallback,first).await;yield Err::<Vec<u8>,std::io::Error>(std::io::Error::new(std::io::ErrorKind::TimedOut,"upstream stream idle timeout"));drop(slot_guard);return;},
+        Err(_)=>{record(&s2,ev(&rid,&rm,&pn,&mn,"读取响应失败",latency,state.input_tokens,state.output_tokens,state.cached_tokens,0,"SSE 空闲超时"),false,fallback,first).await;yield Err::<Vec<u8>,std::io::Error>(std::io::Error::new(std::io::ErrorKind::TimedOut,"upstream stream idle timeout"));drop(slot_guard);return;},
         Ok(None)=>break,
         Ok(Some(Ok(chunk)))=>chunk,
-        Ok(Some(Err(error)))=>{record(&s2,ev(&rm,&pn,&mn,"读取响应失败",latency,state.input_tokens,state.output_tokens,0,&error.to_string()),false,fallback,first).await;yield Err::<Vec<u8>,std::io::Error>(std::io::Error::other(error));drop(slot_guard);return;},
+        Ok(Some(Err(error)))=>{record(&s2,ev(&rid,&rm,&pn,&mn,"读取响应失败",latency,state.input_tokens,state.output_tokens,state.cached_tokens,0,&error.to_string()),false,fallback,first).await;yield Err::<Vec<u8>,std::io::Error>(std::io::Error::other(error));drop(slot_guard);return;},
        };
        buffer.extend_from_slice(&chunk);let mut consumed=0;
        while let Some(relative)=buffer[consumed..].iter().position(|b|*b==b'\n'){let end=consumed+relative+1;let out=openai_stream_line(&proto,&buffer[consumed..end],&id,&mn,&mut state);consumed=end;if !out.is_empty(){yield Ok::<Vec<u8>,std::io::Error>(out);}}
@@ -235,25 +282,25 @@ async fn chat(State(s):State<Shared>,headers:HeaderMap,body:axum::body::Bytes)->
       }
       if !buffer.is_empty(){let out=openai_stream_line(&proto,&buffer,&id,&mn,&mut state);if !out.is_empty(){yield Ok::<Vec<u8>,std::io::Error>(out);}}
       if !state.done{yield Ok::<Vec<u8>,std::io::Error>(b"data: [DONE]\n\n".to_vec());}
-      record(&s2,ev(&rm,&pn,&mn,if fallback{"已切换"}else{"成功"},latency,state.input_tokens,state.output_tokens,0,"SSE 流完成"),true,fallback,first).await;
+      record(&s2,ev(&rid,&rm,&pn,&mn,if fallback{"已切换"}else{"成功"},latency,state.input_tokens,state.output_tokens,state.cached_tokens,0,"SSE 流完成"),true,fallback,first).await;
       drop(slot_guard);
      };
      rb=with_route_headers(rb,p,model,if c.auto_sort_models{&c.routing_strategy}else{"manual"},latency);return rb.body(Body::from_stream(stream)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"response build error"})));
     }
-      let hs=up.headers().clone();let raw=match up.bytes().await{Ok(b)=>b,Err(e)=>{record(&s,ev(&requested,&p.name,model,"读取响应失败",start.elapsed().as_millis()as u64,0,0,attempt as u32,&e.to_string()),false,idx>first_active,is_first&&attempt==0).await;break;}};let bytes=normalize_response(&p.protocol,model,&raw);let v:Value=serde_json::from_slice(&bytes).unwrap_or(Value::Null);let input=v.pointer("/usage/prompt_tokens").or_else(||v.pointer("/usage/input_tokens")).and_then(Value::as_u64).unwrap_or(0);let output=v.pointer("/usage/completion_tokens").or_else(||v.pointer("/usage/output_tokens")).and_then(Value::as_u64).unwrap_or(0);record(&s,ev(&requested,&p.name,model,if idx>first_active{"已切换"}else{"成功"},start.elapsed().as_millis()as u64,input,output,attempt as u32,"上游响应正常"),true,idx>first_active,is_first&&attempt==0).await;let mut rb=Response::builder().status(status);if p.protocol!="OpenAI-compatible"{rb=rb.header(header::CONTENT_TYPE,"application/json");}else{for h in [header::CONTENT_TYPE,header::CACHE_CONTROL]{if let Some(v)=hs.get(&h){rb=rb.header(h,v.clone());}}}rb=with_route_headers(rb,p,model,if c.auto_sort_models{&c.routing_strategy}else{"manual"},start.elapsed().as_millis()as u64);return rb.body(Body::from(bytes)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"response build error"})));}
+      let hs=up.headers().clone();let raw=match up.bytes().await{Ok(b)=>b,Err(e)=>{record(&s,ev(&request_id,&requested,&p.name,model,"读取响应失败",start.elapsed().as_millis()as u64,0,0,0,attempt as u32,&e.to_string()),false,idx>first_active,is_first&&attempt==0).await;break;}};let bytes=normalize_response(&p.protocol,model,&raw);let v:Value=serde_json::from_slice(&bytes).unwrap_or(Value::Null);let input=v.pointer("/usage/prompt_tokens").or_else(||v.pointer("/usage/input_tokens")).and_then(Value::as_u64).unwrap_or(0);let output=v.pointer("/usage/completion_tokens").or_else(||v.pointer("/usage/output_tokens")).and_then(Value::as_u64).unwrap_or(0);let cached=v.pointer("/usage/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0);record(&s,ev(&request_id,&requested,&p.name,model,if idx>first_active{"已切换"}else{"成功"},start.elapsed().as_millis()as u64,input,output,cached,attempt as u32,"上游响应正常"),true,idx>first_active,is_first&&attempt==0).await;let mut rb=Response::builder().status(status);if p.protocol!="OpenAI-compatible"{rb=rb.header(header::CONTENT_TYPE,"application/json");}else{for h in [header::CONTENT_TYPE,header::CACHE_CONTROL]{if let Some(v)=hs.get(&h){rb=rb.header(h,v.clone());}}}rb=with_route_headers(rb,p,model,if c.auto_sort_models{&c.routing_strategy}else{"manual"},start.elapsed().as_millis()as u64);return rb.body(Body::from(bytes)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"response build error"})));}
       let retry_after=retry_after_secs(up.headers());
       let bytes=up.bytes().await.unwrap_or_default();
       let detail=String::from_utf8_lossy(&bytes).chars().take(240).collect::<String>();
       let retry_same=status==StatusCode::TOO_MANY_REQUESTS||status.is_server_error()||status==StatusCode::REQUEST_TIMEOUT;
       let will_retry=retry_same&&attempt<c.max_retries;
       let label=if will_retry{"上游失败 · 重试"}else if status==StatusCode::UNAUTHORIZED||status==StatusCode::FORBIDDEN{"上游拒绝"}else if retry_same{"上游失败"}else{"请求失败"};
-      record(&s,ev(&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,attempt as u32,&detail),false,idx>first_active,is_first&&attempt==0).await;
+      record(&s,ev(&request_id,&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,0,attempt as u32,&detail),false,idx>first_active,is_first&&attempt==0).await;
       let final_status=if status==StatusCode::UNAUTHORIZED||status==StatusCode::FORBIDDEN{StatusCode::BAD_GATEWAY}else{status};
       last_error=Some((final_status,bytes));
       if will_retry{let delay=retry_after.map(|seconds|Duration::from_secs(seconds.min(60))).unwrap_or_else(||Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5))));tokio::time::sleep(delay).await;continue;}
       break;
     }
-    Err(e)=>{let will_retry=attempt<c.max_retries;let label=if will_retry{"连接失败 · 重试"}else{"连接失败"};record(&s,ev(&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,attempt as u32,&e.to_string()),false,idx>first_active,is_first&&attempt==0).await;if will_retry{tokio::time::sleep(Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5)))).await;continue;}break;}
+    Err(e)=>{let will_retry=attempt<c.max_retries;let label=if will_retry{"连接失败 · 重试"}else{"连接失败"};record(&s,ev(&request_id,&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,0,attempt as u32,&e.to_string()),false,idx>first_active,is_first&&attempt==0).await;if will_retry{tokio::time::sleep(Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5)))).await;continue;}break;}
    }
   }
  }
@@ -299,7 +346,7 @@ fn load_metrics(c:&Config)->Metrics{
             if let Ok(e)=serde_json::from_str::<RouteEvent>(&line){
                 if e.new_request{m.requests+=1;}
                 if e.success{
-                    m.successful+=1;m.input_tokens+=e.input_tokens;m.output_tokens+=e.output_tokens;m.cost_usd+=e.cost_usd;
+                    m.successful+=1;m.input_tokens+=e.input_tokens;m.output_tokens+=e.output_tokens;m.cached_tokens+=e.cached_tokens;m.cost_usd+=e.cost_usd;
                     if is_current_month(&e.at){let used=m.monthly_tokens_by_provider.entry(e.provider.clone()).or_default();*used=used.saturating_add(e.tokens);}
                 }else{m.failed_attempts+=1;}
                 if e.fallback{m.fallbacks+=1;}
@@ -307,7 +354,7 @@ fn load_metrics(c:&Config)->Metrics{
             }
         }
     }
-    m.events=events.into_iter().rev().collect();m
+    m.events=events.into_iter().collect();m.events.sort_by(|a,b|b.at.cmp(&a.at));m
 }
 fn app_router(state:Shared)->Router{Router::new().route("/health",get(health)).route("/v1/models",get(model_list)).route("/v1/chat/completions",post(chat)).layer(DefaultBodyLimit::max(32*1024*1024)).with_state(state)}
 async fn bind_listener(port:u16)->Result<tokio::net::TcpListener,String>{let mut last=String::new();for _ in 0..20{match tokio::net::TcpListener::bind(("127.0.0.1",port)).await{Ok(listener)=>return Ok(listener),Err(error)=>last=error.to_string()}tokio::time::sleep(Duration::from_millis(50)).await;}Err(last)}
@@ -316,7 +363,7 @@ fn launch_server(port:u16,config:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLoc
 #[derive(Clone,Copy,PartialEq)]enum Page{Overview,Providers,Activity,Settings}
 struct App{
     config:Config,shared:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLock<Metrics>>,circuit:Arc<Mutex<HashMap<String,(u32,Instant)>>>,rt:tokio::runtime::Runtime,
-    page:Page,running:bool,running_port:Option<u16>,stop_tx:Option<tokio::sync::oneshot::Sender<()>>,status:String,
+    range:TimeRange,page:Page,running:bool,running_port:Option<u16>,stop_tx:Option<tokio::sync::oneshot::Sender<()>>,status:String,
     tray:Option<tray_icon::TrayIcon>,tray_ids:Option<[tray_icon::menu::MenuId;5]>,tray_events:Receiver<tray_icon::menu::MenuId>,start_minimized:bool,hidden_to_tray:bool,
     edit:bool,edit_index:Option<usize>,edit_provider:Provider,edit_models:String,show_key:bool,
     alias_text:String,allow_text:String,forward_text:String,export_path:String,import_path:String,filter:String,
@@ -325,7 +372,7 @@ struct App{
 impl App{
     fn new(ctx:egui::Context)->Self{
         let config=load_config();let metrics=load_metrics(&config);let shared=Arc::new(AsyncRwLock::new(config.clone()));let circuit=Arc::new(Mutex::new(HashMap::new()));let tray_pair=make_tray_icon();let(tray,tray_ids)=match tray_pair{Some((t,ids))=>(Some(t),Some(ids)),None=>(None,None)};let (tray_event_tx,tray_events)=mpsc::channel();if tray.is_some(){let repaint=ctx.clone();let show_id=tray_ids.as_ref().map(|ids|ids[0].clone());thread::spawn(move||{let receiver=tray_icon::menu::MenuEvent::receiver();while let Ok(event)=receiver.recv(){if show_id.as_ref()==Some(&event.id){repaint.send_viewport_cmd(egui::ViewportCommand::Visible(true));repaint.send_viewport_cmd(egui::ViewportCommand::Focus);}if tray_event_tx.send(event.id).is_err(){break;}repaint.request_repaint();}});}let start_minimized=std::env::args().any(|a|a=="--start-minimized");if config.start_at_login{let _=set_login_start(true);}
-        let mut a=Self{config,shared,metrics:Arc::new(AsyncRwLock::new(metrics)),circuit,tray,tray_ids,tray_events,start_minimized,hidden_to_tray:false,rt:tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Tokio runtime"),page:Page::Overview,running:false,running_port:None,stop_tx:None,status:"尚未启动".into(),edit:false,edit_index:None,edit_provider:Provider::default(),edit_models:String::new(),show_key:false,alias_text:String::new(),allow_text:String::new(),forward_text:String::new(),export_path:"llmrouter-export.json".into(),import_path:"llmrouter-export.json".into(),filter:String::new(),test_rx:None,test_status:String::new(),model_catalog:Vec::new(),model_fetch_rx:None,model_fetch_status:String::new(),toast:None,confirm_exit:false};
+        let mut a=Self{config,shared,metrics:Arc::new(AsyncRwLock::new(metrics)),circuit,tray,tray_ids,tray_events,start_minimized,hidden_to_tray:false,rt:tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Tokio runtime"),range:TimeRange::Today,page:Page::Overview,running:false,running_port:None,stop_tx:None,status:"尚未启动".into(),edit:false,edit_index:None,edit_provider:Provider::default(),edit_models:String::new(),show_key:false,alias_text:String::new(),allow_text:String::new(),forward_text:String::new(),export_path:"llmrouter-export.json".into(),import_path:"llmrouter-export.json".into(),filter:String::new(),test_rx:None,test_status:String::new(),model_catalog:Vec::new(),model_fetch_rx:None,model_fetch_status:String::new(),toast:None,confirm_exit:false};
         a.alias_text=a.config.model_aliases.iter().map(|(k,v)|format!("{} = {}",k,v.join(","))).collect::<Vec<_>>().join("\n");a.allow_text=a.config.allowed_models.join("\n");a.forward_text=a.config.forward_headers.join("\n");
         if a.config.start_service_on_launch||a.start_minimized{a.start();}a
     }
@@ -348,7 +395,7 @@ impl App{
     fn import_config(&mut self){match fs::read_to_string(&self.import_path).ok().and_then(|s|serde_json::from_str::<Config>(&s).ok()){Some(mut c)=>{if let Err(message)=validate_config(&c){self.toast=Some((format!("导入失败：{message}"),5.0));return;}let mut ids=std::collections::HashSet::new();for p in &mut c.providers{if p.id.is_empty()||!ids.insert(p.id.clone()){p.id=uuid::Uuid::new_v4().to_string();ids.insert(p.id.clone());}}c.local_api_key=self.config.local_api_key.clone();for p in &mut c.providers{if let Ok(e)=keyring::Entry::new("llmrouter",&p.id){if let Ok(k)=e.get_password(){p.api_key=k;}}}self.config=c;self.alias_text=self.config.model_aliases.iter().map(|(k,v)|format!("{} = {}",k,v.join(","))).collect::<Vec<_>>().join("\n");self.allow_text=self.config.allowed_models.join("\n");self.forward_text=self.config.forward_headers.join("\n");self.save();},None=>self.toast=Some(("导入失败：无法读取或解析 JSON 配置".into(),4.0))}}
     fn export_config(&mut self){self.apply_aliases();let data=match serde_json::to_string_pretty(&self.config){Ok(s)=>s,Err(e)=>{self.toast=Some((format!("导出失败：{e}"),4.0));return;}};match fs::write(&self.export_path,data){Ok(())=>self.toast=Some(("已导出（不包含 API Key）".into(),3.0)),Err(e)=>self.toast=Some((format!("导出失败：{e}"),4.0))}}
     fn apply_aliases(&mut self){let mut aliases=BTreeMap::new();for line in self.alias_text.lines(){if let Some((name,list))=line.split_once('='){let name=name.trim();let targets:Vec<String>=list.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();if !name.is_empty()&&!targets.is_empty(){aliases.insert(name.to_string(),targets);}}}self.config.model_aliases=aliases;self.config.allowed_models=self.allow_text.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();self.config.forward_headers=self.forward_text.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_ascii_lowercase).collect();}
-    fn export_csv(&mut self){let m=self.rt.block_on(async{self.metrics.read().await.clone()});let mut out=String::from("timestamp,requested_model,provider,model,status,latency_ms,input_tokens,output_tokens,cost_usd,attempt,detail\n");for e in m.events.iter().rev(){out.push_str(&format!("\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{},{},{},{:.8},{},\"{}\"\n",e.at.to_rfc3339(),csv(&e.requested_model),csv(&e.provider),csv(&e.model),csv(&e.status),e.latency_ms,e.input_tokens,e.output_tokens,e.cost_usd,e.attempt,csv(&e.detail)));}match fs::write(&self.export_path,out){Ok(_)=>self.toast=Some(("路由记录已导出 CSV".into(),3.0)),Err(e)=>self.toast=Some((format!("导出失败：{e}"),4.0))}}
+    fn export_csv(&mut self){let m=self.rt.block_on(async{self.metrics.read().await.clone()});let mut out=String::from("timestamp,request_id,requested_model,provider,model,status,latency_ms,input_tokens,output_tokens,cached_tokens,cost_usd,attempt,detail\n");for e in m.events.iter().rev(){out.push_str(&format!("\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{},{},{},{},{:.8},{},\"{}\"\n",e.at.to_rfc3339(),csv(&e.request_id),csv(&e.requested_model),csv(&e.provider),csv(&e.model),csv(&e.status),e.latency_ms,e.input_tokens,e.output_tokens,e.cached_tokens,e.cost_usd,e.attempt,csv(&e.detail)));}match fs::write(&self.export_path,out){Ok(_)=>self.toast=Some(("路由记录已导出 CSV".into(),3.0)),Err(e)=>self.toast=Some((format!("导出失败：{e}"),4.0))}}
 }
 fn csv(s:&str)->String{s.replace('"',"\"\"").replace('\n'," ").replace('\r'," ")}
 impl eframe::App for App{
@@ -371,17 +418,179 @@ fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
 fn nav(ui:&mut egui::Ui,page:&mut Page,to:Page,icon:&str,title:&str){let selected=*page==to;let r=egui::Frame::none().fill(if selected{Color32::from_rgb(31,47,70)}else{BG}).rounding(egui::Rounding::same(7.0)).inner_margin(egui::Margin::symmetric(11.0,9.0)).show(ui,|ui|{ui.set_width(ui.available_width());ui.horizontal(|ui|{ui.label(RichText::new(icon).color(if selected{BLUE}else{MUTED}));ui.label(RichText::new(title).color(if selected{TEXT}else{MUTED}));});}).response;if r.interact(egui::Sense::click()).clicked(){*page=to;}}
 fn form(ui:&mut egui::Ui,label:&str,value:&mut String,hint:&str){ui.add_space(5.0);ui.label(RichText::new(label).size(11.0).color(MUTED));ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY));}
 fn panel<R>(ui:&mut egui::Ui,title:&str,sub:&str,f:impl FnOnce(&mut egui::Ui)->R){egui::Frame::none().fill(PANEL).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(10.0)).inner_margin(egui::Margin::same(15.0)).show(ui,|ui|{ui.label(RichText::new(title).strong().color(TEXT));ui.label(RichText::new(sub).size(10.0).color(MUTED));ui.separator();f(ui);});}
-fn metric(ui:&mut egui::Ui,title:&str,value:impl Into<String>,sub:impl Into<String>,color:Color32){let value=value.into();let sub=sub.into();egui::Frame::none().fill(PANEL).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(9.0)).inner_margin(egui::Margin::same(13.0)).show(ui,|ui|{ui.label(RichText::new(title).size(11.0).color(MUTED));ui.label(RichText::new(value).size(24.0).strong().color(TEXT));ui.label(RichText::new(sub).size(10.0).color(color));});}
+fn metric(ui:&mut egui::Ui,title:&str,value:impl Into<String>,sub:impl Into<String>,color:Color32){let value=value.into();let sub=sub.into();egui::Frame::none().fill(PANEL).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(9.0)).inner_margin(egui::Margin::same(13.0)).show(ui,|ui|{ui.label(RichText::new(title).size(11.0).color(MUTED));ui.label(RichText::new(value).size(21.0).strong().color(TEXT));ui.label(RichText::new(sub).size(10.0).color(color));});}
 impl App{
     fn overview(&mut self,ui:&mut egui::Ui){
-        ui.label(RichText::new("总览面板").size(23.0).strong().color(TEXT));ui.label(RichText::new("实时请求、用量、成本与路由健康状态").size(12.0).color(MUTED));ui.add_space(14.0);
+        ui.horizontal(|ui|{
+            ui.vertical(|ui|{
+                ui.label(RichText::new("总览面板").size(23.0).strong().color(TEXT));
+                ui.label(RichText::new("请求与 Token 用量、路由拓扑、模型健康").size(12.0).color(MUTED));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                let mut range=self.range;
+                for value in [TimeRange::Today,TimeRange::H24,TimeRange::D7,TimeRange::D30,TimeRange::All]{ui.selectable_value(&mut range,value,value.label());}
+                self.range=range;
+            });
+        });
+        ui.label(RichText::new("范围统计来自内存中最近 5000 次上游尝试；「全部」的顶部卡片使用持久化累计").size(9.0).color(MUTED));
+        ui.add_space(12.0);
         let m=self.rt.block_on(async{self.metrics.read().await.clone()});
-        ui.columns(4,|c|{metric(&mut c[0],"客户端请求",m.requests.to_string(),"持久化记录",BLUE);metric(&mut c[1],"成功请求",m.successful.to_string(),format!("成功率 {:.1}%",if m.requests==0{0.0}else{m.successful as f64*100.0/m.requests as f64}),GREEN);metric(&mut c[2],"Token 用量",(m.input_tokens+m.output_tokens).to_string(),format!("入 {} / 出 {}",m.input_tokens,m.output_tokens),ORANGE);metric(&mut c[3],"估算费用",format!("${:.6}",m.cost_usd),format!("{} 次回退 · {} 次上游失败",m.fallbacks,m.failed_attempts),Color32::from_rgb(190,145,255));});
-        ui.add_space(14.0);ui.columns(2,|c|{
+        let snapshot=usage_snapshot(&m,self.range);
+        let rate=if snapshot.requests==0{0.0}else{snapshot.successes as f64*100.0/snapshot.requests as f64};
+        let cache_rate=if snapshot.input==0{0.0}else{snapshot.cached as f64*100.0/snapshot.input as f64};
+        ui.columns(5,|c|{
+            metric(&mut c[0],"客户端请求",fmt_count(snapshot.requests),format!("成功率 {rate:.1}% · {} 次尝试",fmt_count(snapshot.attempts)),BLUE);
+            metric(&mut c[1],"输入 TOKEN",fmt_count(snapshot.input),format!("缓存命中 {cache_rate:.1}%"),ORANGE);
+            metric(&mut c[2],"缓存 TOKEN",fmt_count(snapshot.cached),"上游报告的缓存读取量",BLUE);
+            metric(&mut c[3],"输出 TOKEN",fmt_count(snapshot.output),format!("{} 次回退",fmt_count(snapshot.fallbacks)),GREEN);
+            metric(&mut c[4],"估算费用",fmt_cost(snapshot.cost),"按配置价格估算，不是账单",Color32::from_rgb(190,145,255));
+        });
+        ui.add_space(14.0);
+        let available=ui.available_width();
+        let right_width=(available*0.36).clamp(260.0,390.0);
+        let left_width=(available-right_width-10.0).max(300.0);
+        ui.horizontal_top(|ui|{
+            ui.allocate_ui_with_layout(Vec2::new(left_width,380.0),egui::Layout::top_down(egui::Align::Min),|ui|{ui.set_width(left_width);self.routing_map(ui,&snapshot);});
+            ui.add_space(10.0);
+            ui.allocate_ui_with_layout(Vec2::new(right_width,380.0),egui::Layout::top_down(egui::Align::Min),|ui|{ui.set_width(right_width);self.recent_requests(ui,&m);});
+        });
+        ui.add_space(14.0);
+        self.model_usage(ui,&snapshot);
+        ui.add_space(14.0);
+        ui.columns(2,|c|{
             panel(&mut c[0],"本地服务","OpenAI-compatible · 仅本机访问",|ui|{ui.label(RichText::new(&self.status).color(if self.running{GREEN}else{MUTED}));ui.label(RichText::new(format!("http://127.0.0.1:{}/v1",self.running_port.unwrap_or(self.config.listen_port))).monospace().color(BLUE));ui.label(RichText::new("/health  ·  /v1/models  ·  /v1/chat/completions").size(10.0).color(MUTED));if self.config.local_api_key.is_empty(){ui.label(RichText::new("本地 API Key 未启用（建议在设置中开启）").color(ORANGE));}});
             panel(&mut c[1],"供应商健康","连续失败 3 次后冷却 30 秒",|ui|{for p in self.config.providers.iter().filter(|p|p.enabled){let(failures,remaining)=self.circuit.lock().unwrap_or_else(|e|e.into_inner()).get(&p.name).map(|(n,t)|(*n,if *n>=3&&t.elapsed()<Duration::from_secs(30){30u64.saturating_sub(t.elapsed().as_secs())}else{0})).unwrap_or((0,0));ui.horizontal(|ui|{ui.label(RichText::new("●").color(if remaining>0{ORANGE}else if failures>0{RED}else{GREEN}));ui.label(RichText::new(&p.name).color(TEXT));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(if remaining>0{format!("冷却 {} 秒",remaining)}else if failures>0{format!("连续失败 {} 次",failures)}else{format!("{} 模型 · 未熔断",p.models.len())}).size(10.0).color(MUTED));});});}});
         });
-        ui.add_space(14.0);panel(ui,"最近路由","上游每次尝试均单独记录",|ui|{if m.events.is_empty(){ui.label(RichText::new("暂无请求记录。启动服务后发送请求即可查看路由过程。").color(MUTED));}else{ui.horizontal(|ui|{head(ui,"时间",90.0);head(ui,"请求模型",120.0);head(ui,"上游 / 模型",230.0);head(ui,"结果",125.0);head(ui,"耗时",65.0);});for e in m.events.iter().take(6){row(ui,e);}}});self.model_pool(ui,&m);
+        self.model_pool(ui,&m);
+    }
+    fn routing_map(&self,ui:&mut egui::Ui,snapshot:&UsageSnapshot){
+        let mut nodes:Vec<(Provider,UsageAgg)>=Vec::new();
+        for provider in self.config.providers.iter(){let agg=snapshot.providers.get(&provider.name).cloned().unwrap_or_default();if provider.enabled||agg.attempts>0{nodes.push((provider.clone(),agg));}}
+        let total_nodes=nodes.len();
+        if nodes.len()>12{nodes.sort_by(|a,b|b.1.attempts.cmp(&a.1.attempts).then_with(||a.0.name.cmp(&b.0.name)));nodes.truncate(12);}
+        let sub=if total_nodes>12{format!("供应商活跃度、健康度与 Token 流向 · 显示活动前 12 / {total_nodes}")}else{"供应商活跃度、健康度与 Token 流向".to_string()};
+        panel(ui,"路由拓扑",&sub,|ui|{
+            let width=ui.available_width();let height=260.0;
+            let(response,painter)=ui.allocate_painter(Vec2::new(width,height),egui::Sense::hover());
+            let rect=response.rect;
+            if nodes.is_empty(){painter.text(rect.center(),egui::Align2::CENTER_CENTER,"启用供应商后在此显示路由拓扑",egui::FontId::proportional(12.0),MUTED);return;}
+            for i in 1..6{let y=rect.top()+height*i as f32/6.0;painter.line_segment([egui::pos2(rect.left()+8.0,y),egui::pos2(rect.right()-8.0,y)],Stroke::new(1.0_f32,Color32::from_rgba_unmultiplied(255,255,255,6)));}
+            let center_rect=egui::Rect::from_center_size(rect.center(),Vec2::new(112.0,56.0));
+            let chip_w=((width-170.0)/2.0).clamp(90.0,150.0);
+            let left_count=(nodes.len()+1)/2;let right_count=nodes.len()-left_count;
+            let rows=left_count.max(right_count).max(1);
+            let row_height=(height-20.0)/rows as f32;
+            let chip_h=(row_height-8.0).clamp(34.0,54.0);
+            let left_x=10.0+chip_w/2.0;let right_x=width-10.0-chip_w/2.0;
+            let mut node_rects:Vec<(egui::Rect,usize)>=Vec::with_capacity(nodes.len());
+            for(index,(_provider,agg))in nodes.iter().enumerate(){
+                let is_left=index<left_count;
+                let column_index=if is_left{index}else{index-left_count};
+                let column_count=if is_left{left_count}else{right_count.max(1)};
+                let offset=(rows-column_count)as f32*row_height/2.0;
+                let center=rect.min+Vec2::new(if is_left{left_x}else{right_x},10.0+offset+row_height*(column_index as f32+0.5));
+                let color=usage_color(agg);
+                let share=agg.attempts as f32/snapshot.attempts.max(1)as f32;
+                let anchor=if is_left{center_rect.left_center()}else{center_rect.right_center()};
+                let end=center+Vec2::new(if is_left{chip_w/2.0}else{-chip_w/2.0},0.0);
+                painter.line_segment([anchor,end],Stroke::new(1.0+share*5.0,Color32::from_rgba_unmultiplied(color.r(),color.g(),color.b(),120)));
+                if agg.last.map(|last|(Utc::now()-last).num_seconds()<60).unwrap_or(false){painter.circle_filled(end,3.5,color);}
+                node_rects.push((egui::Rect::from_center_size(center,Vec2::new(chip_w,chip_h)),index));
+            }
+            painter.rect_filled(center_rect,egui::Rounding::same(12.0),Color32::from_rgb(20,30,46));
+            painter.rect_stroke(center_rect,egui::Rounding::same(12.0),Stroke::new(1.5_f32,BLUE));
+            painter.text(rect.center()+Vec2::new(0.0,-10.0),egui::Align2::CENTER_CENTER,"LLM ROUTER",egui::FontId::proportional(13.0),TEXT);
+            painter.text(rect.center()+Vec2::new(0.0,10.0),egui::Align2::CENTER_CENTER,&format!("{} 次尝试",fmt_count(snapshot.attempts)),egui::FontId::proportional(10.0),MUTED);
+            for(node_rect,index)in &node_rects{
+                let(provider,agg)=&nodes[*index];
+                let cooling=provider_cooling(&self.circuit,&provider.name);
+                let color=if cooling{ORANGE}else{usage_color(agg)};
+                painter.rect_filled(*node_rect,egui::Rounding::same(8.0),Color32::from_rgb(23,32,47));
+                painter.rect_stroke(*node_rect,egui::Rounding::same(8.0),Stroke::new(1.0_f32,color));
+                painter.text(node_rect.center()+Vec2::new(0.0,-9.0),egui::Align2::CENTER_CENTER,&truncate_text(&provider.name,14),egui::FontId::proportional(11.5),TEXT);
+                let detail=if agg.attempts==0{"暂无请求".to_string()}else{format!("{}次 · {} · {}",fmt_count(agg.attempts),fmt_duration(agg.avg_latency().unwrap_or(0)),fmt_compact(agg.input+agg.output))};
+                painter.text(node_rect.center()+Vec2::new(0.0,9.0),egui::Align2::CENTER_CENTER,&detail,egui::FontId::proportional(9.0),MUTED);
+            }
+            if let Some(position)=response.hover_pos(){
+                if let Some((_,index))=node_rects.iter().find(|(node_rect,_)|node_rect.contains(position)){
+                    let(provider,agg)=&nodes[*index];
+                    let tier=tier_label(match provider.fallback_tier.as_str(){"budget"=>1,"free"=>2,_=>0});
+                    let mut text=format!("{}\n协议 {} · 层级 {}\n尝试 {} · 成功 {} · 失败 {}\n输入 {} / 输出 {} / 缓存 {}\n平均耗时 {}\n最近 {}",provider.name,provider.protocol,tier,fmt_count(agg.attempts),fmt_count(agg.successes),fmt_count(agg.attempts.saturating_sub(agg.successes)),fmt_count(agg.input),fmt_count(agg.output),fmt_count(agg.cached),agg.avg_latency().map(fmt_duration).unwrap_or_else(||"—".into()),agg.last.map(time_ago).unwrap_or_else(||"—".into()));
+                    if provider_cooling(&self.circuit,&provider.name){text.push_str("\n状态：冷却中");}
+                    let mut models:Vec<(&String,&UsageAgg)>=snapshot.models.iter().filter(|((provider_name,_),_)|provider_name==&provider.name).map(|((_,model),agg)|(model,agg)).collect();
+                    models.sort_by(|a,b|b.1.attempts.cmp(&a.1.attempts));
+                    for(model,model_agg)in models.iter().take(5){text.push_str(&format!("\n· {} · {} 次 · 入 {} / 出 {}",truncate_text(model,34),fmt_count(model_agg.attempts),fmt_compact(model_agg.input),fmt_compact(model_agg.output)));}
+                    response.on_hover_ui(|ui|{ui.label(RichText::new(text).size(10.5));});
+                }
+            }
+        });
+    }
+    fn recent_requests(&self,ui:&mut egui::Ui,metrics:&Metrics){
+        let groups=request_groups(metrics,self.range);
+        let count=groups.len();
+        panel(ui,"最近请求",&format!("按一次客户端调用聚合 · {count} 条"),|ui|{
+            if groups.is_empty(){ui.label(RichText::new("所选范围暂无请求记录。").color(MUTED));return;}
+            egui::ScrollArea::vertical().id_source("recent_requests_scroll").max_height(280.0).auto_shrink([false,false]).show(ui,|ui|{
+                for events in groups.iter().take(10){
+                    let attempts:&[&RouteEvent]=events.as_slice();
+                    let latest=attempts.last().copied().unwrap_or(events[0]);
+                    let requested=attempts.first().map(|event|event.requested_model.as_str()).unwrap_or("");
+                    let input:u64=attempts.iter().filter(|event|event.success).map(|event|event.input_tokens).sum();
+                    let output:u64=attempts.iter().filter(|event|event.success).map(|event|event.output_tokens).sum();
+                    let cached:u64=attempts.iter().filter(|event|event.success).map(|event|event.cached_tokens).sum();
+                    let latency:u64=attempts.iter().map(|event|event.latency_ms).sum();
+                    let frame=egui::Frame::none().fill(PANEL_ALT).stroke(Stroke::new(1.0_f32,Color32::from_rgb(31,43,61))).rounding(egui::Rounding::same(7.0)).inner_margin(egui::Margin::symmetric(9.0,7.0)).show(ui,|ui|{
+                        ui.horizontal(|ui|{
+                            ui.label(RichText::new(time_ago(latest.at)).size(9.5).color(MUTED));
+                            ui.label(RichText::new(truncate_text(requested,20)).size(11.0).strong().color(TEXT));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(format!("入 {} · 出 {}",fmt_compact(input),fmt_compact(output))).size(9.5).color(BLUE));});
+                        });
+                        for event in attempts.iter(){
+                            ui.horizontal(|ui|{
+                                ui.label(RichText::new("→").size(9.0).color(MUTED));
+                                let color=if event.success{GREEN}else if event.status.starts_with("上游拒绝")||event.status.starts_with("请求失败"){RED}else{ORANGE};
+                                ui.label(RichText::new(format!("{}/{}",truncate_text(&event.provider,12),truncate_text(&event.model,20))).size(9.5).color(color));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(fmt_duration(event.latency_ms)).size(9.0).color(MUTED));});
+                            });
+                        }
+                        ui.label(RichText::new(format!("总耗时 {} · {} 次尝试 · 缓存 {}",fmt_duration(latency),attempts.len(),fmt_compact(cached))).size(9.0).color(MUTED));
+                    });
+                    frame.response.on_hover_ui(|ui|{
+                        ui.label(RichText::new(format!("请求：{requested}")).strong());
+                        for event in attempts{ui.label(RichText::new(format!("{} / {}\n{} · {} · 入 {} / 出 {} / 缓存 {}\n{}",event.provider,event.model,event.status,fmt_duration(event.latency_ms),fmt_count(event.input_tokens),fmt_count(event.output_tokens),fmt_count(event.cached_tokens),event.detail)).size(10.0));}
+                    });
+                    ui.add_space(6.0);
+                }
+                if count>10{ui.label(RichText::new(format!("仅显示最近 10 条，共 {count} 条")).size(9.0).color(MUTED));}
+            });
+        });
+    }
+    fn model_usage(&self,ui:&mut egui::Ui,snapshot:&UsageSnapshot){
+        let mut rows:Vec<(&(String,String),&UsageAgg)>=snapshot.models.iter().collect();
+        rows.sort_by(|a,b|b.1.attempts.cmp(&a.1.attempts).then_with(||a.0.cmp(b.0)));
+        panel(ui,"模型用量",&format!("所选范围 · {} 个模型 · 按尝试次数排序",rows.len()),|ui|{
+            if rows.is_empty(){ui.label(RichText::new("所选范围暂无模型用量。").color(MUTED));return;}
+            egui::ScrollArea::vertical().id_source("model_usage_scroll").max_height(260.0).auto_shrink([false,false]).show(ui,|ui|{
+                egui::Grid::new("model_usage_grid").num_columns(8).spacing([12.0,5.0]).striped(true).show(ui,|ui|{
+                    for header in ["供应商 / 模型","尝试","成功","输入","输出","缓存","平均耗时","最近使用"]{ui.label(RichText::new(header).size(10.0).color(MUTED));}
+                    ui.end_row();
+                    for(key,agg)in rows.iter().take(50){
+                        let(provider,model)=*key;let agg=*agg;
+                        let name=format!("{provider} / {model}");
+                        let success_color=if agg.attempts>0&&agg.successes==agg.attempts{GREEN}else if agg.successes==0{RED}else{ORANGE};
+                        ui.label(RichText::new(truncate_text(&name,40)).size(10.0).monospace().color(TEXT)).on_hover_text(format!("{name}\n输入 {} / 输出 {} / 缓存 {}\n平均耗时 {} · 最近 {}",fmt_count(agg.input),fmt_count(agg.output),fmt_count(agg.cached),agg.avg_latency().map(fmt_duration).unwrap_or_else(||"—".into()),agg.last.map(time_ago).unwrap_or_else(||"—".into())));
+                        ui.label(RichText::new(fmt_count(agg.attempts)).size(10.0).color(MUTED));
+                        ui.label(RichText::new(fmt_count(agg.successes)).size(10.0).color(success_color));
+                        ui.label(RichText::new(fmt_compact(agg.input)).size(10.0).color(ORANGE));
+                        ui.label(RichText::new(fmt_compact(agg.output)).size(10.0).color(GREEN));
+                        ui.label(RichText::new(fmt_compact(agg.cached)).size(10.0).color(BLUE));
+                        ui.label(RichText::new(agg.avg_latency().map(fmt_duration).unwrap_or_else(||"—".into())).size(10.0).color(MUTED));
+                        ui.label(RichText::new(agg.last.map(time_ago).unwrap_or_else(||"—".into())).size(10.0).color(MUTED));
+                        ui.end_row();
+                    }
+                });
+            });
+        });
     }
     fn model_pool(&mut self,ui:&mut egui::Ui,metrics:&Metrics){
         let mut rows=Vec::<(Provider,String,f64)>::new();
@@ -570,6 +779,7 @@ mod tests{
         assert_eq!(value["usage"]["prompt_tokens"],7);
         assert_eq!(value["usage"]["completion_tokens"],7);
         assert_eq!(value["usage"]["total_tokens"],14);
+        assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"],2);
     }
 
     #[tokio::test]
@@ -638,6 +848,7 @@ mod tests{
         let call=|payload:&str|format!("data: {payload}\n");
         openai_stream_line("Anthropic",call(r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":2,"output_tokens":1}}}"#).as_bytes(),"id","claude",&mut state);
         assert_eq!(state.input_tokens,7);
+        assert_eq!(state.cached_tokens,2);
         openai_stream_line("Anthropic",call(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#).as_bytes(),"id","claude",&mut state);
         let out=openai_stream_line("Anthropic",call(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#).as_bytes(),"id","claude",&mut state);
         assert_eq!(first_data_value(&out)["choices"][0]["delta"]["content"],"hi");
@@ -767,5 +978,51 @@ mod tests{
         assert_eq!(response.headers().get("x-routed-via").and_then(|value|value.to_str().ok()),Some("Fast/fast-model"));
         assert!(started.elapsed()<Duration::from_secs(5));
         let metrics=shared.metrics.read().await;assert!(metrics.failed_attempts>=1);assert!(metrics.successful>=1);
+    }
+
+    #[test]
+    fn usage_snapshot_aggregates_requests_models_and_cache_tokens(){
+        let mut metrics=Metrics::default();
+        metrics.events.push(RouteEvent{at:Utc::now(),request_id:"r1".into(),requested_model:"auto".into(),provider:"A".into(),model:"m1".into(),status:"成功".into(),latency_ms:100,input_tokens:10,output_tokens:5,cached_tokens:3,cost_usd:0.5,new_request:true,success:true,..Default::default()});
+        metrics.events.push(RouteEvent{at:Utc::now(),request_id:"r1".into(),requested_model:"auto".into(),provider:"B".into(),model:"m2".into(),status:"连接失败".into(),latency_ms:50,new_request:false,success:false,..Default::default()});
+        let snapshot=usage_snapshot(&metrics,TimeRange::H24);
+        assert_eq!(snapshot.requests,1);
+        assert_eq!(snapshot.attempts,2);
+        assert_eq!(snapshot.successes,1);
+        assert_eq!(snapshot.failures,1);
+        assert_eq!(snapshot.input,10);
+        assert_eq!(snapshot.output,5);
+        assert_eq!(snapshot.cached,3);
+        assert!((snapshot.cost-0.5).abs()<1e-9);
+        assert_eq!(snapshot.providers["A"].attempts,1);
+        assert_eq!(snapshot.providers["A"].successes,1);
+        assert_eq!(snapshot.models[&("B".to_string(),"m2".to_string())].attempts,1);
+        assert_eq!(snapshot.models[&("A".to_string(),"m1".to_string())].cached,3);
+    }
+
+    #[test]
+    fn route_event_deserializes_old_log_lines(){
+        let line=r#"{"at":"2026-12-06T07:06:08Z","requested_model":"auto","provider":"NVIDIA NIM","model":"z-ai/glm-5.3-flash","status":"上游失败","latency_ms":1,"tokens":0,"input_tokens":0,"output_tokens":0,"cost_usd":0.0,"attempt":0,"new_request":true,"success":false,"fallback":false,"detail":""}"#;
+        let event:RouteEvent=serde_json::from_str(line).unwrap();
+        assert_eq!(event.cached_tokens,0);
+        assert!(event.request_id.is_empty());
+    }
+
+    #[test]
+    fn request_groups_merges_legacy_attempts_and_orders_by_latest(){
+        let now=Utc::now();
+        let mut metrics=Metrics::default();
+        metrics.events.push(RouteEvent{at:now,request_id:"r1".into(),provider:"A".into(),model:"m1".into(),success:true,..Default::default()});
+        metrics.events.push(RouteEvent{at:now-chrono::Duration::minutes(1),request_id:"r1".into(),provider:"B".into(),model:"m2".into(),success:false,..Default::default()});
+        metrics.events.push(RouteEvent{at:now-chrono::Duration::minutes(4),provider:"D".into(),model:"legacy2".into(),success:true,..Default::default()});
+        metrics.events.push(RouteEvent{at:now-chrono::Duration::minutes(5),provider:"C".into(),model:"legacy1".into(),new_request:true,success:false,..Default::default()});
+        let groups=request_groups(&metrics,TimeRange::H24);
+        assert_eq!(groups.len(),2);
+        assert_eq!(groups[0].len(),2);
+        assert_eq!(groups[0][0].provider,"B");
+        assert_eq!(groups[0][1].provider,"A");
+        assert_eq!(groups[1].len(),2);
+        assert_eq!(groups[1][0].provider,"C");
+        assert_eq!(groups[1][1].provider,"D");
     }
 }
