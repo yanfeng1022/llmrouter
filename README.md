@@ -58,4 +58,4 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - 支持系统托盘菜单：显示/隐藏窗口、启动/停止服务、退出。托盘事件在后台监听；主窗口隐藏时仍可通过「显示窗口」唤醒。关闭窗口可选择隐藏到托盘。
 - 支持 Linux XDG Autostart、macOS LaunchAgent 和 Windows 当前用户 Run 项登录自启动；登录启动时以 `--start-minimized` 运行并启动路由服务。平台策略或桌面环境可能阻止托盘/自启动，设置保存时会报告自启动错误。
 
-应用配置和默认 JSONL 路径相对于启动工作目录。配置可在设置页导入/导出；导出路径和日志路径可自行修改。Linux 桌面编译系统托盘依赖时，可能需要安装发行版提供的 AppIndicator/GTK 开发包。
+配置文件保存在系统应用配置目录（Windows `%APPDATA%\LLMRouter`、macOS `~/Library/Application Support/LLMRouter`、Linux `$XDG_CONFIG_HOME/llmrouter` 或 `~/.config/llmrouter`），并从当前目录或程序目录的旧版 `llmrouter.json` 自动迁移。默认 JSONL 日志路径仍相对于启动工作目录。配置可在设置页导入/导出；导出路径和日志路径可自行修改。Linux 桌面编译系统托盘依赖时，可能需要安装发行版提供的 AppIndicator/GTK 开发包。
