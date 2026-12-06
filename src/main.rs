@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use std::{collections::{BTreeMap,HashMap,VecDeque},fs,path::PathBuf,sync::{atomic::{AtomicUsize,Ordering},mpsc::{self,Receiver},Arc,Mutex},thread,time::{Duration,Instant}};
+use std::{collections::{BTreeMap,BTreeSet,HashMap,VecDeque},fs,path::{Path,PathBuf},sync::{atomic::{AtomicBool,AtomicUsize,Ordering},mpsc::{self,Receiver},Arc,Mutex},thread,time::{Duration,Instant}};
+use base64::Engine as _;
+use egui_commonmark::CommonMarkCache;
 use axum::{body::Body,extract::{DefaultBodyLimit,State},http::{header,HeaderMap,HeaderValue,StatusCode},response::{IntoResponse,Response},routing::{get,post},Json,Router};
 use chrono::{DateTime,Datelike,Local,Utc};
 use eframe::egui;use egui::{Color32,RichText,Stroke,Vec2};use futures_util::StreamExt;use reqwest::Client;use serde::{Deserialize,Serialize};use serde_json::{json,Value};use tokio::sync::RwLock as AsyncRwLock;
@@ -34,6 +36,16 @@ fn merge_provider_info(target:&mut ModelInfo,update:&ModelInfo)->bool{
 }
 #[derive(Clone,Serialize,Deserialize)]#[serde(default)]struct Provider{id:String,name:String,base_url:String,#[serde(skip)]api_key:String,models:Vec<String>,model_info:BTreeMap<String,ModelInfo>,enabled:bool,fallback_tier:String,monthly_token_quota:u64,protocol:String,chat_path:String,headers_json:String,auth_header:String,auth_prefix:String,proxy_url:String,input_price_per_million:f64,output_price_per_million:f64}
 impl Default for Provider{fn default()->Self{Self{id:uuid::Uuid::new_v4().to_string(),name:String::new(),base_url:"https://api.openai.com/v1".into(),api_key:String::new(),models:vec![],model_info:BTreeMap::new(),enabled:true,fallback_tier:"primary".into(),monthly_token_quota:0,protocol:"OpenAI-compatible".into(),chat_path:"/chat/completions".into(),headers_json:"{}".into(),auth_header:"Authorization".into(),auth_prefix:"Bearer".into(),proxy_url:String::new(),input_price_per_million:0.0,output_price_per_million:0.0}}}
+#[derive(Clone,Serialize,Deserialize,Default)]#[serde(default)]struct ChatAttachment{id:String,name:String,mime:String,data:String}
+#[derive(Clone,Serialize,Deserialize)]#[serde(default)]struct ChatMessage{id:String,role:String,text:String,attachments:Vec<ChatAttachment>,at:DateTime<Utc>,model:String,error:String,streaming:bool}
+impl Default for ChatMessage{fn default()->Self{Self{id:String::new(),role:String::new(),text:String::new(),attachments:Vec::new(),at:Utc::now(),model:String::new(),error:String::new(),streaming:false}}}
+#[derive(Clone,Serialize,Deserialize)]#[serde(default)]struct ChatSession{id:String,title:String,created_at:DateTime<Utc>,updated_at:DateTime<Utc>,model:String,messages:Vec<ChatMessage>}
+impl Default for ChatSession{fn default()->Self{Self{id:String::new(),title:"新对话".into(),created_at:Utc::now(),updated_at:Utc::now(),model:"auto".into(),messages:Vec::new()}}}
+impl ChatSession{fn new(model:&str)->Self{Self{id:uuid::Uuid::new_v4().to_string(),title:"新对话".into(),created_at:Utc::now(),updated_at:Utc::now(),model:model.to_string(),messages:Vec::new()}}}
+#[derive(Clone)]struct ChatCancel{flag:Arc<AtomicBool>,notify:Arc<tokio::sync::Notify>}
+impl ChatCancel{fn new()->Self{Self{flag:Arc::new(AtomicBool::new(false)),notify:Arc::new(tokio::sync::Notify::new())}}fn cancel(&self){self.flag.store(true,Ordering::Relaxed);self.notify.notify_one();}fn cancelled(&self)->bool{self.flag.load(Ordering::Relaxed)}}
+enum ChatStreamKind{Delta(String),Meta(String),Done,Error(String)}
+struct ChatStreamEvent{session_id:String,message_id:String,kind:ChatStreamKind}
 fn builtin_providers()->Vec<Provider>{[
 ("OpenAI","https://api.openai.com/v1","OpenAI-compatible","/chat/completions"),
 ("Anthropic","https://api.anthropic.com","Anthropic","/v1/messages"),
@@ -175,7 +187,7 @@ fn protocol_payload(p:&Provider,model:&str,input:&Value)->Value{
      let mut blocks=Vec::new();
      match &content{
       Value::String(text)=>{if !text.is_empty(){blocks.push(json!({"type":"text","text":text}));}},
-      Value::Array(parts)=>{for part in parts{if let Some(text)=part.get("text").and_then(Value::as_str){if !text.is_empty(){blocks.push(json!({"type":"text","text":text}));}}}},
+      Value::Array(parts)=>{for part in parts{if let Some(text)=part.get("text").and_then(Value::as_str){if !text.is_empty(){blocks.push(json!({"type":"text","text":text}));}}if let Some(url)=part.pointer("/image_url/url").and_then(Value::as_str).or_else(||part.get("image_url").and_then(Value::as_str)){if let Some(block)=anthropic_image_block(url){blocks.push(block);}}}},
       Value::Null=>{},
       other=>blocks.push(json!({"type":"text","text":other.to_string()})),
      }
@@ -207,6 +219,7 @@ fn protocol_payload(p:&Provider,model:&str,input:&Value)->Value{
      }
      let mut parts=Vec::new();
      if !text.is_empty(){parts.push(json!({"text":text}));}
+     if role!="assistant"{if let Some(items)=content.as_array(){for part in items{if let Some(url)=part.pointer("/image_url/url").and_then(Value::as_str).or_else(||part.get("image_url").and_then(Value::as_str)){if let Some(image)=gemini_image_part(url){parts.push(image);}}}}}
      if let Some(calls)=msg.get("tool_calls").and_then(Value::as_array){for call in calls{let args=call.pointer("/function/arguments").and_then(Value::as_str).and_then(|s|serde_json::from_str::<Value>(s).ok()).unwrap_or(json!({}));parts.push(json!({"functionCall":{"name":call.pointer("/function/name"),"args":args}}));}}
      push_gemini_content(&mut contents,if role=="assistant"{"model"}else{"user"},parts);
     }
@@ -298,6 +311,8 @@ async fn chat(State(s):State<Shared>,headers:HeaderMap,body:axum::body::Bytes)->
  let mut candidates:Vec<(Provider,String)>=if let Some(targets)=c.model_aliases.get(&requested){targets.iter().flat_map(|target|alias_candidates(&c,target)).collect()}else{let mut out=Vec::new();for p in c.providers.iter().filter(|p|p.enabled){for model in &p.models{if requested=="auto"||requested=="router-auto"||model==&requested{out.push((p.clone(),model.clone()));}}}out};
  if candidates.is_empty(){return api_response(StatusCode::SERVICE_UNAVAILABLE,json!({"error":{"message":"No route matches requested model"}}));}
  let routing_metrics=s.metrics.read().await.clone();if c.auto_sort_models{candidates.sort_by(|a,b|model_tier(&a.0,&a.1).cmp(&model_tier(&b.0,&b.1)).then_with(||model_score(&b.0,&b.1,&routing_metrics,&c.routing_strategy).partial_cmp(&model_score(&a.0,&a.1,&routing_metrics,&c.routing_strategy)).unwrap_or(std::cmp::Ordering::Equal)).then_with(||model_key(&a.0,&a.1).cmp(&model_key(&b.0,&b.1))));}else{let positions:BTreeMap<String,usize>=model_order_keys(&c).into_iter().enumerate().map(|(i,k)|(k,i)).collect();candidates.sort_by(|a,b|model_tier(&a.0,&a.1).cmp(&model_tier(&b.0,&b.1)).then_with(||positions.get(&model_key(&a.0,&a.1)).copied().unwrap_or(usize::MAX).cmp(&positions.get(&model_key(&b.0,&b.1)).copied().unwrap_or(usize::MAX))));}
+ let route_list_request=auto_request||c.model_aliases.contains_key(&requested);
+ if route_list_request&&payload_has_images(&payload){let vision=vision_candidates(&candidates);if !vision.is_empty(){candidates=vision;}}
  if auto_request{candidates.sort_by_key(|(p,model)|model_recently_failed(&routing_metrics,p,model));}
  let first_active=candidates.iter().position(|(p,_)|!provider_cooling(&s.circuit,&p.name)).unwrap_or(candidates.len()-1);
  let mut last_error:Option<(StatusCode,axum::body::Bytes)>=None;
@@ -367,6 +382,66 @@ fn cfg_path()->PathBuf{config_dir().unwrap_or_else(||std::env::current_dir().unw
 fn legacy_cfg_path()->Option<PathBuf>{let mut candidates=Vec::new();if let Ok(path)=std::env::current_dir(){candidates.push(path.join("llmrouter.json"));}if let Ok(exe)=std::env::current_exe(){if let Some(parent)=exe.parent(){candidates.push(parent.join("llmrouter.json"));}}candidates.into_iter().find(|path|path.is_file())}
 fn load_config()->Config{let path=cfg_path();let mut source=path.clone();let text=match fs::read_to_string(&path){Ok(text)=>text,Err(_)=>if let Some(old)=legacy_cfg_path(){source=old.clone();fs::read_to_string(old).unwrap_or_default()}else{String::new()}};let migrate=source!=path;let legacy:Value=serde_json::from_str(&text).unwrap_or(Value::Null);let mut c:Config=serde_json::from_str(&text).unwrap_or_default();let raw_providers=legacy.get("providers").and_then(Value::as_array);let mut needs_save=migrate;let mut credentials_saved=true;if let Ok(e)=keyring::Entry::new("llmrouter","gateway-key"){if let Ok(k)=e.get_password(){c.local_api_key=k;}}let mut seen_ids=std::collections::HashSet::new();for(i,p)in c.providers.iter_mut().enumerate(){if raw_providers.and_then(|items|items.get(i)).and_then(|item|item.get("id")).and_then(Value::as_str).filter(|id|!id.is_empty()).is_none()&&raw_providers.is_some(){needs_save=true;}if p.id.is_empty()||!seen_ids.insert(p.id.clone()){p.id=uuid::Uuid::new_v4().to_string();seen_ids.insert(p.id.clone());needs_save=true;}if let Ok(e)=keyring::Entry::new("llmrouter",&p.id){if let Ok(k)=e.get_password(){p.api_key=k;}}if p.api_key.is_empty(){p.api_key=legacy.pointer(&format!("/providers/{i}/api_key")).and_then(Value::as_str).unwrap_or("").into();if !p.api_key.is_empty(){match keyring::Entry::new("llmrouter",&p.id){Ok(e)=>if e.set_password(&p.api_key).is_err(){credentials_saved=false;},Err(_)=>credentials_saved=false}}}}if needs_save&&credentials_saved{save_config(&c);}c}
 fn save_config(c:&Config)->bool{let path=cfg_path();if let Some(parent)=path.parent(){if fs::create_dir_all(parent).is_err(){return false;}}let Ok(data)=serde_json::to_vec_pretty(c)else{return false;};if fs::write(&path,data).is_err(){return false;}#[cfg(unix)]{use std::os::unix::fs::PermissionsExt;if fs::set_permissions(path,fs::Permissions::from_mode(0o600)).is_err(){return false;}}true}
+fn chats_path()->PathBuf{config_dir().unwrap_or_else(||std::env::current_dir().unwrap_or_default()).join("chats.json")}
+fn load_chat_sessions()->Vec<ChatSession>{let mut sessions=fs::read_to_string(chats_path()).ok().and_then(|text|serde_json::from_str::<Vec<ChatSession>>(&text).ok()).unwrap_or_default();for session in &mut sessions{session.messages.retain(|message|!(message.role=="assistant"&&message.text.is_empty()&&message.error.is_empty()));for message in &mut session.messages{message.streaming=false;}}sessions}
+fn save_chat_sessions(sessions:&[ChatSession])->bool{let path=chats_path();if let Some(parent)=path.parent(){if fs::create_dir_all(parent).is_err(){return false;}}let Ok(data)=serde_json::to_vec(sessions)else{return false;};if fs::write(&path,data).is_err(){return false;}#[cfg(unix)]{use std::os::unix::fs::PermissionsExt;if fs::set_permissions(path,fs::Permissions::from_mode(0o600)).is_err(){return false;}}true}
+fn is_image_path(path:&Path)->bool{path.extension().and_then(|ext|ext.to_str()).map(|ext|matches!(ext.to_ascii_lowercase().as_str(),"png"|"jpg"|"jpeg"|"webp"|"gif"|"bmp")).unwrap_or(false)}
+fn load_image_attachment(path:&Path)->Result<ChatAttachment,String>{
+ let image=image::open(path).map_err(|error|format!("无法读取图片：{error}"))?;
+ let mut best=Vec::new();
+ for(max,quality)in[(1600u32,82u8),(1200,78),(1024,72)]{
+  let resized=if image.width()>max||image.height()>max{image.thumbnail(max,max)}else{image.clone()};
+  let rgb=image::DynamicImage::ImageRgb8(resized.to_rgb8());let mut bytes=Vec::new();
+  if rgb.write_to(&mut std::io::Cursor::new(&mut bytes),image::ImageOutputFormat::Jpeg(quality)).is_err(){continue;}
+  best=bytes;if best.len()<=1_000_000{break;}
+ }
+ if best.is_empty(){return Err("无法压缩图片".into());}
+ if best.len()>1_300_000{return Err("图片过大，请使用更小的图片".into());}
+ let name=path.file_name().and_then(|name|name.to_str()).unwrap_or("image").to_string();
+ Ok(ChatAttachment{id:uuid::Uuid::new_v4().to_string(),name,mime:"image/jpeg".into(),data:base64::engine::general_purpose::STANDARD.encode(best)})
+}
+fn chat_attachment_data_url(attachment:&ChatAttachment)->String{format!("data:{};base64,{}",attachment.mime,attachment.data)}
+fn chat_attachment_bytes(cache:&mut HashMap<String,Arc<[u8]>>,attachment:&ChatAttachment)->Arc<[u8]>{cache.entry(attachment.id.clone()).or_insert_with(||Arc::from(base64::engine::general_purpose::STANDARD.decode(attachment.data.as_bytes()).unwrap_or_default())).clone()}
+fn chat_attachment_uri(attachment:&ChatAttachment)->String{let ext=match attachment.mime.as_str(){"image/png"=>"png","image/webp"=>"webp","image/gif"=>"gif",_=>"jpg"};format!("bytes://chat-{}.{}",attachment.id,ext)}
+fn chat_model_options(config:&Config)->Vec<String>{let mut ids=BTreeSet::new();ids.insert("auto".to_string());for name in config.model_aliases.keys(){ids.insert(name.clone());}for provider in config.providers.iter().filter(|provider|provider.enabled){for model in &provider.models{ids.insert(model.clone());}}if !config.allowed_models.is_empty(){ids.retain(|id|config.allowed_models.contains(id));}ids.into_iter().collect()}
+fn model_vision_known(config:&Config,model:&str)->Option<bool>{if model=="auto"||config.model_aliases.contains_key(model){return None;}let mut found=false;for provider in config.providers.iter().filter(|provider|provider.enabled&&provider.models.iter().any(|name|name==model)){if let Some(info)=provider.model_info.get(model){found=true;if info.capabilities.iter().any(|capability|capability=="视觉"){return Some(true);}}}if found{Some(false)}else{None}}
+fn payload_has_images(payload:&Value)->bool{payload.get("messages").and_then(Value::as_array).map(|messages|messages.iter().any(|message|message.get("content").and_then(Value::as_array).map(|parts|parts.iter().any(|part|matches!(part.get("type").and_then(Value::as_str),Some("image_url"|"image"|"input_image")))).unwrap_or(false))).unwrap_or(false)}
+fn vision_candidates(candidates:&[(Provider,String)])->Vec<(Provider,String)>{candidates.iter().filter(|(provider,model)|provider.model_info.get(model).map(|info|info.capabilities.iter().any(|capability|capability=="视觉")).unwrap_or(false)).cloned().collect()}
+fn chat_message_content(message:&ChatMessage)->Value{if message.attachments.is_empty(){Value::String(message.text.clone())}else{let mut parts=Vec::new();if !message.text.trim().is_empty(){parts.push(json!({"type":"text","text":message.text}));}for attachment in &message.attachments{parts.push(json!({"type":"image_url","image_url":{"url":chat_attachment_data_url(attachment)}}));}Value::Array(parts)}}
+fn split_image_data_url(url:&str)->Option<(&str,&str)>{let rest=url.strip_prefix("data:")?;let(meta,data)=rest.split_once(',')?;if !meta.contains("base64"){return None;}let mime=meta.split(';').next().filter(|mime|!mime.is_empty()).unwrap_or("image/jpeg");Some((mime,data))}
+fn anthropic_image_block(url:&str)->Option<Value>{if let Some((mime,data))=split_image_data_url(url){Some(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}))}else if url.starts_with("http://")||url.starts_with("https://"){Some(json!({"type":"image","source":{"type":"url","url":url}}))}else{None}}
+fn gemini_image_part(url:&str)->Option<Value>{if let Some((mime,data))=split_image_data_url(url){Some(json!({"inlineData":{"mimeType":mime,"data":data}}))}else if url.starts_with("http://")||url.starts_with("https://"){Some(json!({"fileData":{"mimeType":"image/jpeg","fileUri":url}}))}else{None}}
+fn chat_sse_delta(value:&Value)->String{value.pointer("/choices/0/delta/content").map(content_text).unwrap_or_default()}
+fn parse_chat_sse(data:&str)->Option<ChatStreamKind>{let data=data.trim();if data=="[DONE]"{return Some(ChatStreamKind::Done);}let value=serde_json::from_str::<Value>(data).ok()?;if let Some(error)=value.get("error"){return Some(ChatStreamKind::Error(error.to_string()));}let delta=chat_sse_delta(&value);if delta.is_empty(){None}else{Some(ChatStreamKind::Delta(delta))}}
+fn emit_chat_event(ctx:&egui::Context,tx:&mpsc::Sender<ChatStreamEvent>,session_id:&str,message_id:&str,kind:ChatStreamKind)->bool{let sent=tx.send(ChatStreamEvent{session_id:session_id.to_owned(),message_id:message_id.to_owned(),kind}).is_ok();ctx.request_repaint();sent}
+async fn chat_stream_request(port:u16,key:String,body:Value,session_id:String,message_id:String,tx:mpsc::Sender<ChatStreamEvent>,cancel:ChatCancel,ctx:egui::Context){
+ let client=match Client::builder().connect_timeout(Duration::from_secs(15)).build(){Ok(client)=>client,Err(error)=>{emit_chat_event(&ctx,&tx,&session_id,&message_id,ChatStreamKind::Error(error.to_string()));return;}};
+ let mut request=client.post(format!("http://127.0.0.1:{port}/v1/chat/completions")).json(&body);
+ if !key.is_empty(){request=request.bearer_auth(&key);}
+ if cancel.cancelled(){return;}
+ let response=tokio::select!{_=cancel.notify.notified()=>return,response=request.send()=>match response{Ok(response)=>response,Err(error)=>{emit_chat_event(&ctx,&tx,&session_id,&message_id,ChatStreamKind::Error(error.to_string()));return;}}};
+ let status=response.status();
+ if !status.is_success(){let text=response.text().await.unwrap_or_default();emit_chat_event(&ctx,&tx,&session_id,&message_id,ChatStreamKind::Error(format!("HTTP {status}: {}",text.chars().take(400).collect::<String>())));return;}
+ if let Some(route)=response.headers().get("x-routed-via").and_then(|value|value.to_str().ok()){emit_chat_event(&ctx,&tx,&session_id,&message_id,ChatStreamKind::Meta(route.to_owned()));}
+ let sse=response.headers().get(header::CONTENT_TYPE).and_then(|value|value.to_str().ok()).map(|value|value.contains("text/event-stream")).unwrap_or(false);
+ if !sse{let text=response.text().await.unwrap_or_default();let delta=serde_json::from_str::<Value>(&text).ok().and_then(|value|value.pointer("/choices/0/message/content").map(content_text)).unwrap_or_default();if !delta.is_empty(){emit_chat_event(&ctx,&tx,&session_id,&message_id,ChatStreamKind::Delta(delta));}emit_chat_event(&ctx,&tx,&session_id,&message_id,ChatStreamKind::Done);return;}
+ let mut upstream=response.bytes_stream();let mut buffer=String::new();let mut done=false;
+ loop{
+  if cancel.cancelled(){return;}
+  let next=tokio::select!{_=cancel.notify.notified()=>{return;},next=upstream.next()=>next};
+  let Some(item)=next else{break;};
+  let chunk=match item{Ok(chunk)=>chunk,Err(error)=>{emit_chat_event(&ctx,&tx,&session_id,&message_id,ChatStreamKind::Error(error.to_string()));return;}};
+  buffer.push_str(&String::from_utf8_lossy(&chunk));
+  while let Some(position)=buffer.find('\n'){
+   let line=buffer[..position].trim_end_matches('\r').trim().to_string();buffer.drain(..=position);
+   let Some(data)=line.strip_prefix("data:")else{continue};
+   match parse_chat_sse(data){Some(ChatStreamKind::Done)=>{done=true;break;},Some(kind)=>{if !emit_chat_event(&ctx,&tx,&session_id,&message_id,kind){return;}},None=>{}}
+  }
+  if done{break;}
+ }
+ if !done{let tail=buffer.trim();if let Some(data)=tail.strip_prefix("data:"){if let Some(ChatStreamKind::Delta(delta))=parse_chat_sse(data){emit_chat_event(&ctx,&tx,&session_id,&message_id,ChatStreamKind::Delta(delta));}}}
+ emit_chat_event(&ctx,&tx,&session_id,&message_id,ChatStreamKind::Done);
+}
 fn validate_config(c:&Config)->Result<(),String>{
  if c.listen_port<1024{return Err("监听端口需在 1024-65535 之间".into());}
  let mut names=std::collections::HashSet::new();
@@ -401,7 +476,7 @@ fn app_router(state:Shared)->Router{Router::new().route("/health",get(health)).r
 async fn bind_listener(port:u16)->Result<tokio::net::TcpListener,String>{let mut last=String::new();for _ in 0..20{match tokio::net::TcpListener::bind(("127.0.0.1",port)).await{Ok(listener)=>return Ok(listener),Err(error)=>last=error.to_string()}tokio::time::sleep(Duration::from_millis(50)).await;}Err(last)}
 fn launch_server(port:u16,config:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLock<Metrics>>,circuit:Arc<Mutex<HashMap<String,(u32,Instant)>>>)->Result<tokio::sync::oneshot::Sender<()>,String>{let(ready_tx,ready_rx)=mpsc::channel();let(stop_tx,stop_rx)=tokio::sync::oneshot::channel();thread::spawn(move||{let rt=match tokio::runtime::Builder::new_multi_thread().enable_all().build(){Ok(r)=>r,Err(e)=>{let _=ready_tx.send(Err(e.to_string()));return;}};rt.block_on(async move{let listener=match bind_listener(port).await{Ok(listener)=>listener,Err(error)=>{let _=ready_tx.send(Err(error));return;}};let _=ready_tx.send(Ok(()));let state=Shared{config,metrics,active:Arc::new(AtomicUsize::new(0)),request_times:Arc::new(Mutex::new(VecDeque::new())),circuit,clients:Arc::new(Mutex::new(HashMap::new())),port};let app=app_router(state);let notify=Arc::new(tokio::sync::Notify::new());let notify_wait=notify.clone();let notified=notify_wait.notified();tokio::pin!(notified);let shutdown={let notify=notify.clone();async move{let _=stop_rx.await;notify.notify_waiters();}};let server=axum::serve(listener,app).with_graceful_shutdown(shutdown);tokio::select!{_=server=>{},_=async move{notified.await;tokio::time::sleep(Duration::from_secs(5)).await;}=>{}}});});ready_rx.recv_timeout(Duration::from_secs(5)).map_err(|e|e.to_string())??;Ok(stop_tx)}
 
-#[derive(Clone,Copy,PartialEq)]enum Page{Overview,Providers,Activity,Settings}
+#[derive(Clone,Copy,PartialEq)]enum Page{Chat,Overview,Providers,Activity,Settings}
 struct App{
     config:Config,shared:Arc<AsyncRwLock<Config>>,metrics:Arc<AsyncRwLock<Metrics>>,circuit:Arc<Mutex<HashMap<String,(u32,Instant)>>>,rt:tokio::runtime::Runtime,
     range:TimeRange,page:Page,running:bool,running_port:Option<u16>,stop_tx:Option<tokio::sync::oneshot::Sender<()>>,status:String,
@@ -409,11 +484,13 @@ struct App{
     edit:bool,edit_index:Option<usize>,edit_provider:Provider,edit_models:String,show_key:bool,
     alias_text:String,allow_text:String,forward_text:String,export_path:String,import_path:String,filter:String,
     test_rx:Option<Receiver<String>>,test_status:String,model_catalog:Vec<(String,ModelInfo)>,model_fetch_rx:Option<Receiver<(String,Result<Vec<(String,ModelInfo)>,String>)>>,model_fetch_status:String,enrich_rx:Option<Receiver<Result<EnrichmentOutcome,String>>>,enrich_status:String,toast:Option<(String,f32)>,confirm_exit:bool,
+    chat_sessions:Vec<ChatSession>,chat_current:Option<String>,chat_input:String,chat_attachments:Vec<ChatAttachment>,chat_images:HashMap<String,Arc<[u8]>>,chat_md_cache:CommonMarkCache,chat_rx:Option<Receiver<ChatStreamEvent>>,chat_generating:Option<String>,chat_cancel:Option<ChatCancel>,chat_rename_id:Option<String>,chat_rename_text:String,chat_delete_id:Option<String>,
 }
 impl App{
     fn new(ctx:egui::Context)->Self{
         let config=load_config();let metrics=load_metrics(&config);let shared=Arc::new(AsyncRwLock::new(config.clone()));let circuit=Arc::new(Mutex::new(HashMap::new()));let tray_pair=make_tray_icon();let(tray,tray_ids)=match tray_pair{Some((t,ids))=>(Some(t),Some(ids)),None=>(None,None)};let (tray_event_tx,tray_events)=mpsc::channel();if tray.is_some(){let repaint=ctx.clone();let show_id=tray_ids.as_ref().map(|ids|ids[0].clone());thread::spawn(move||{let receiver=tray_icon::menu::MenuEvent::receiver();while let Ok(event)=receiver.recv(){if show_id.as_ref()==Some(&event.id){repaint.send_viewport_cmd(egui::ViewportCommand::Visible(true));repaint.send_viewport_cmd(egui::ViewportCommand::Focus);}if tray_event_tx.send(event.id).is_err(){break;}repaint.request_repaint();}});}let start_minimized=std::env::args().any(|a|a=="--start-minimized");if config.start_at_login{let _=set_login_start(true);}
-        let mut a=Self{config,shared,metrics:Arc::new(AsyncRwLock::new(metrics)),circuit,tray,tray_ids,tray_events,start_minimized,hidden_to_tray:false,rt:tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Tokio runtime"),range:TimeRange::Today,page:Page::Overview,running:false,running_port:None,stop_tx:None,status:"尚未启动".into(),edit:false,edit_index:None,edit_provider:Provider::default(),edit_models:String::new(),show_key:false,alias_text:String::new(),allow_text:String::new(),forward_text:String::new(),export_path:"llmrouter-export.json".into(),import_path:"llmrouter-export.json".into(),filter:String::new(),test_rx:None,test_status:String::new(),model_catalog:Vec::new(),model_fetch_rx:None,model_fetch_status:String::new(),enrich_rx:None,enrich_status:String::new(),toast:None,confirm_exit:false};
+        let mut chat_sessions=load_chat_sessions();chat_sessions.sort_by(|a,b|b.updated_at.cmp(&a.updated_at));if chat_sessions.is_empty(){chat_sessions.push(ChatSession::new("auto"));}let chat_current=chat_sessions.first().map(|session|session.id.clone());
+        let mut a=Self{config,shared,metrics:Arc::new(AsyncRwLock::new(metrics)),circuit,tray,tray_ids,tray_events,start_minimized,hidden_to_tray:false,rt:tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Tokio runtime"),range:TimeRange::Today,page:Page::Overview,running:false,running_port:None,stop_tx:None,status:"尚未启动".into(),edit:false,edit_index:None,edit_provider:Provider::default(),edit_models:String::new(),show_key:false,alias_text:String::new(),allow_text:String::new(),forward_text:String::new(),export_path:"llmrouter-export.json".into(),import_path:"llmrouter-export.json".into(),filter:String::new(),test_rx:None,test_status:String::new(),model_catalog:Vec::new(),model_fetch_rx:None,model_fetch_status:String::new(),enrich_rx:None,enrich_status:String::new(),toast:None,confirm_exit:false,chat_sessions,chat_current,chat_input:String::new(),chat_attachments:Vec::new(),chat_images:HashMap::new(),chat_md_cache:CommonMarkCache::default(),chat_rx:None,chat_generating:None,chat_cancel:None,chat_rename_id:None,chat_rename_text:String::new(),chat_delete_id:None};
         a.alias_text=a.config.model_aliases.iter().map(|(k,v)|format!("{} = {}",k,v.join(","))).collect::<Vec<_>>().join("\n");a.allow_text=a.config.allowed_models.join("\n");a.forward_text=a.config.forward_headers.join("\n");
         if a.config.start_service_on_launch||a.start_minimized{a.start();}a
     }
@@ -447,24 +524,254 @@ impl App{
     fn export_config(&mut self){self.apply_aliases();let data=match serde_json::to_string_pretty(&self.config){Ok(s)=>s,Err(e)=>{self.toast=Some((format!("导出失败：{e}"),4.0));return;}};match fs::write(&self.export_path,data){Ok(())=>self.toast=Some(("已导出（不包含 API Key）".into(),3.0)),Err(e)=>self.toast=Some((format!("导出失败：{e}"),4.0))}}
     fn apply_aliases(&mut self){let mut aliases=BTreeMap::new();for line in self.alias_text.lines(){if let Some((name,list))=line.split_once('='){let name=name.trim();let targets:Vec<String>=list.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();if !name.is_empty()&&!targets.is_empty(){aliases.insert(name.to_string(),targets);}}}self.config.model_aliases=aliases;self.config.allowed_models=self.allow_text.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();self.config.forward_headers=self.forward_text.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_ascii_lowercase).collect();}
     fn export_csv(&mut self){let m=self.rt.block_on(async{self.metrics.read().await.clone()});let mut out=String::from("timestamp,request_id,requested_model,provider,model,status,latency_ms,input_tokens,output_tokens,cached_tokens,cost_usd,attempt,detail\n");for e in m.events.iter().rev(){out.push_str(&format!("\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{},{},{},{},{:.8},{},\"{}\"\n",e.at.to_rfc3339(),csv(&e.request_id),csv(&e.requested_model),csv(&e.provider),csv(&e.model),csv(&e.status),e.latency_ms,e.input_tokens,e.output_tokens,e.cached_tokens,e.cost_usd,e.attempt,csv(&e.detail)));}match fs::write(&self.export_path,out){Ok(_)=>self.toast=Some(("路由记录已导出 CSV".into(),3.0)),Err(e)=>self.toast=Some((format!("导出失败：{e}"),4.0))}}
+    fn chat_session_index(&self)->Option<usize>{let id=self.chat_current.as_ref()?;self.chat_sessions.iter().position(|session|&session.id==id)}
+    fn save_chats(&mut self){if !save_chat_sessions(&self.chat_sessions){self.toast=Some(("无法写入 chats.json".into(),5.0));}}
+    fn new_chat_session(&mut self){let session=ChatSession::new("auto");self.chat_current=Some(session.id.clone());self.chat_sessions.insert(0,session);self.chat_input.clear();self.chat_attachments.clear();self.save_chats();}
+    fn select_chat_session(&mut self,id:String){self.chat_current=Some(id);self.chat_input.clear();self.chat_attachments.clear();}
+    fn cancel_chat(&mut self){
+        if let Some(cancel)=self.chat_cancel.take(){cancel.cancel();}
+        if let Some(session_id)=self.chat_generating.clone(){if let Some(session)=self.chat_sessions.iter_mut().find(|session|session.id==session_id){for message in session.messages.iter_mut().rev(){if message.streaming{message.streaming=false;break;}}session.messages.retain(|message|!(message.role=="assistant"&&message.text.is_empty()&&message.error.is_empty()));session.updated_at=Utc::now();}}
+        self.chat_generating=None;self.chat_rx=None;self.save_chats();
+    }
+    fn delete_chat_session(&mut self,id:&str){
+        if self.chat_generating.as_deref()==Some(id){self.cancel_chat();}
+        self.chat_sessions.retain(|session|session.id!=id);
+        if self.chat_current.as_deref()==Some(id){self.chat_current=self.chat_sessions.first().map(|session|session.id.clone());}
+        if self.chat_sessions.is_empty(){let session=ChatSession::new("auto");self.chat_current=Some(session.id.clone());self.chat_sessions.push(session);}
+        self.save_chats();
+    }
+    fn add_chat_image_path(&mut self,path:&Path){
+        if self.chat_attachments.len()>=4{self.toast=Some(("每个会话最多附加 4 张图片".into(),4.0));return;}
+        match load_image_attachment(path){Ok(attachment)=>self.chat_attachments.push(attachment),Err(error)=>self.toast=Some((error,5.0))}
+    }
+    fn poll_chat_events(&mut self){
+        let Some(receiver)=self.chat_rx.take()else{return;};
+        let mut keep_open=true;
+        loop{
+            match receiver.try_recv(){
+                Ok(event)=>{
+                    let mut finished=false;let mut error_toast=None;
+                    match event.kind{
+                        ChatStreamKind::Delta(delta)=>{if let Some(session)=self.chat_sessions.iter_mut().find(|session|session.id==event.session_id){if let Some(message)=session.messages.iter_mut().find(|message|message.id==event.message_id){message.text.push_str(&delta);message.streaming=true;}session.updated_at=Utc::now();}},
+                        ChatStreamKind::Meta(route)=>{if let Some(message)=find_chat_message(&mut self.chat_sessions,&event.session_id,&event.message_id){message.model=route;}},
+                        ChatStreamKind::Done=>{if let Some(message)=find_chat_message(&mut self.chat_sessions,&event.session_id,&event.message_id){message.streaming=false;}finished=true;},
+                        ChatStreamKind::Error(error)=>{if let Some(message)=find_chat_message(&mut self.chat_sessions,&event.session_id,&event.message_id){message.error=error.clone();message.streaming=false;}finished=true;error_toast=Some(format!("对话失败：{error}"));}
+                    }
+                    if let Some(message)=error_toast{self.toast=Some((message,7.0));}
+                    if finished{if let Some(session)=self.chat_sessions.iter_mut().find(|session|session.id==event.session_id){session.updated_at=Utc::now();}self.chat_generating=None;self.chat_cancel=None;self.save_chats();keep_open=false;break;}
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty)=>break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected)=>{self.chat_generating=None;self.chat_cancel=None;keep_open=false;break;}
+            }
+        }
+        if keep_open{self.chat_rx=Some(receiver);}
+    }
+    fn chat_send(&mut self,ctx:&egui::Context){
+        if self.chat_generating.is_some(){return;}
+        let Some(port)=self.running_port else{self.toast=Some(("本地路由服务未启动，请先启动服务".into(),5.0));return;};
+        if self.chat_sessions.is_empty(){let session=ChatSession::new("auto");self.chat_current=Some(session.id.clone());self.chat_sessions.push(session);}
+        let Some(index)=self.chat_session_index()else{return;};
+        let text=self.chat_input.trim().to_string();
+        if text.is_empty()&&self.chat_attachments.is_empty(){return;}
+        let options=chat_model_options(&self.config);
+        let mut model=self.chat_sessions[index].model.clone();
+        if !options.contains(&model){model=options.first().cloned().unwrap_or_else(||"auto".into());}
+        let user_message=ChatMessage{id:uuid::Uuid::new_v4().to_string(),role:"user".into(),text:text.clone(),attachments:self.chat_attachments.clone(),at:Utc::now(),model:String::new(),error:String::new(),streaming:false};
+        let assistant_id=uuid::Uuid::new_v4().to_string();
+        let mut api_messages=Vec::new();
+        for existing in &self.chat_sessions[index].messages{
+            if existing.role=="assistant"&&(existing.text.trim().is_empty()||!existing.error.is_empty()){continue;}
+            if existing.role=="user"&&existing.text.trim().is_empty()&&existing.attachments.is_empty(){continue;}
+            api_messages.push(json!({"role":existing.role,"content":chat_message_content(existing)}));
+        }
+        api_messages.push(json!({"role":"user","content":chat_message_content(&user_message)}));
+        let body=json!({"model":model,"messages":api_messages,"stream":true});
+        let body_len=serde_json::to_vec(&body).map(|bytes|bytes.len()).unwrap_or(usize::MAX);
+        if body_len>self.config.max_body_bytes.max(1){self.toast=Some((format!("请求体约 {} KB，超过当前 {} KB 上限；请减少图片或提高请求体上限",body_len/1024,self.config.max_body_bytes/1024),7.0));return;}
+        {
+            let session=&mut self.chat_sessions[index];
+            session.model=model.clone();
+            if session.title=="新对话"||session.title.trim().is_empty(){session.title=chat_session_title(&text,!self.chat_attachments.is_empty());}
+            session.updated_at=Utc::now();
+            session.messages.push(user_message);
+            session.messages.push(ChatMessage{id:assistant_id.clone(),role:"assistant".into(),text:String::new(),attachments:Vec::new(),at:Utc::now(),model:model.clone(),error:String::new(),streaming:true});
+        }
+        let session_id=self.chat_sessions[index].id.clone();
+        self.chat_input.clear();self.chat_attachments.clear();self.save_chats();
+        let(tx,rx)=mpsc::channel();self.chat_rx=Some(rx);self.chat_generating=Some(session_id.clone());let cancel=ChatCancel::new();self.chat_cancel=Some(cancel.clone());
+        let key=self.config.local_api_key.clone();let ctx=ctx.clone();
+        thread::spawn(move||{match tokio::runtime::Builder::new_current_thread().enable_all().build(){Ok(runtime)=>runtime.block_on(chat_stream_request(port,key,body,session_id,assistant_id,tx,cancel,ctx)),Err(error)=>{let _=tx.send(ChatStreamEvent{session_id,message_id:assistant_id,kind:ChatStreamKind::Error(error.to_string())});ctx.request_repaint();}}});
+    }
+    fn chat(&mut self,ui:&mut egui::Ui){
+        let dropped=ui.ctx().input(|input|input.raw.dropped_files.clone());
+        if !dropped.is_empty(){for file in dropped{if let Some(path)=file.path{if is_image_path(&path){self.add_chat_image_path(&path);}}}ui.ctx().input_mut(|input|input.raw.dropped_files.clear());}
+        egui::SidePanel::left("chat_sessions_panel").resizable(false).exact_width(236.0).frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(0.0,6.0))).show_inside(ui,|ui|{self.chat_sessions_ui(ui);});
+        egui::TopBottomPanel::top("chat_header_panel").resizable(false).frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(14.0,9.0))).show_inside(ui,|ui|{self.chat_header_ui(ui);});
+        egui::TopBottomPanel::bottom("chat_composer_panel").resizable(false).frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(14.0,10.0))).show_inside(ui,|ui|{self.chat_composer_ui(ui);});
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(BG)).show_inside(ui,|ui|{self.chat_messages_ui(ui);});
+        self.chat_dialogs(ui.ctx());
+    }
+    fn chat_sessions_ui(&mut self,ui:&mut egui::Ui){
+        ui.horizontal(|ui|{ui.label(RichText::new("对话").size(13.0).strong().color(TEXT));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.button("＋ 新对话").clicked(){self.new_chat_session();}});});
+        ui.add_space(6.0);
+        let mut select=None;let mut rename=None;let mut delete=None;
+        let height=ui.available_height().max(120.0);
+        egui::ScrollArea::vertical().id_source("chat_sessions_scroll").max_height(height).auto_shrink([false,false]).show(ui,|ui|{
+            for session in &self.chat_sessions{
+                let active=self.chat_current.as_deref()==Some(session.id.as_str());
+                egui::Frame::none().fill(if active{Color32::from_rgb(31,47,70)}else{PANEL}).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(8.0,6.0)).show(ui,|ui|{
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui|{
+                        let title=ui.add_sized([140.0,18.0],egui::Label::new(RichText::new(&session.title).size(11.0).color(if active{TEXT}else{MUTED})).truncate(true).sense(egui::Sense::click())).on_hover_text(&session.title);
+                        if title.clicked(){select=Some(session.id.clone());}
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                            if ui.small_button("×").on_hover_text("删除对话").clicked(){delete=Some(session.id.clone());}
+                            if ui.small_button("改名").on_hover_text("重命名").clicked(){rename=Some((session.id.clone(),session.title.clone()));}
+                        });
+                    });
+                    ui.horizontal(|ui|{ui.label(RichText::new(truncate_text(&session.model,16)).size(9.0).color(MUTED));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(time_ago(session.updated_at)).size(9.0).color(MUTED));});});
+                    if self.chat_generating.as_deref()==Some(session.id.as_str()){ui.label(RichText::new("生成中…").size(9.0).color(ORANGE));}
+                });
+                ui.add_space(5.0);
+            }
+        });
+        if let Some(id)=select{self.select_chat_session(id);}
+        if let Some((id,title))=rename{self.chat_rename_id=Some(id);self.chat_rename_text=title;}
+        if let Some(id)=delete{self.chat_delete_id=Some(id);}
+    }
+    fn chat_header_ui(&mut self,ui:&mut egui::Ui){
+        let Some(index)=self.chat_session_index()else{ui.label("没有对话");return;};
+        let options=chat_model_options(&self.config);
+        if !options.contains(&self.chat_sessions[index].model){self.chat_sessions[index].model=options.first().cloned().unwrap_or_else(||"auto".into());}
+        let mut model_changed=false;let mut rename=false;
+        let title=truncate_text(&self.chat_sessions[index].title,30);
+        ui.horizontal(|ui|{
+            ui.label(RichText::new(&title).size(16.0).strong().color(TEXT)).on_hover_text(&self.chat_sessions[index].title);
+            if ui.small_button("改名").on_hover_text("重命名").clicked(){rename=true;}
+        });
+        ui.horizontal_wrapped(|ui|{
+            ui.label(RichText::new("模型").size(10.0).color(MUTED));
+            let session=&mut self.chat_sessions[index];
+            egui::ComboBox::from_id_source("chat_model_picker").selected_text(truncate_text(&session.model,26)).width(180.0).show_ui(ui,|ui|{for option in &options{if ui.selectable_value(&mut session.model,option.clone(),option).changed(){model_changed=true;}}});
+            if self.running{ui.label(RichText::new("● 服务在线").size(9.5).color(GREEN));}else{ui.label(RichText::new("● 服务未启动").size(9.5).color(ORANGE));if ui.small_button("启动服务").clicked(){self.start();}}
+            if self.chat_generating.is_some(){ui.label(RichText::new("正在生成…").size(9.5).color(ORANGE));}
+        });
+        if model_changed{self.chat_sessions[index].updated_at=Utc::now();self.save_chats();}
+        if rename{self.chat_rename_id=Some(self.chat_sessions[index].id.clone());self.chat_rename_text=self.chat_sessions[index].title.clone();}
+    }
+    fn chat_messages_ui(&mut self,ui:&mut egui::Ui){
+        let Some(index)=self.chat_session_index()else{return;};
+        let session_id=self.chat_sessions[index].id.clone();
+        let generating=self.chat_generating.as_deref()==Some(session_id.as_str());
+        let messages=&self.chat_sessions[index].messages;
+        let cache=&mut self.chat_md_cache;
+        let images=&mut self.chat_images;
+        let height=ui.available_height();
+        egui::ScrollArea::vertical().id_source(("chat_messages_scroll",session_id)).stick_to_bottom(true).max_height(height).auto_shrink([false,false]).show(ui,|ui|{
+            ui.set_width(ui.available_width());
+            if messages.is_empty(){ui.add_space(30.0);ui.vertical_centered(|ui|{ui.label(RichText::new("开始一段新对话").size(17.0).color(TEXT));ui.label(RichText::new("输入文字，或附加图片进行图文问答").size(11.0).color(MUTED));});return;}
+            for message in messages{render_chat_message(ui,message,cache,images);}
+            if generating{ui.label(RichText::new("…").size(12.0).color(ORANGE));}
+        });
+    }
+    fn chat_composer_ui(&mut self,ui:&mut egui::Ui){
+        let Some(index)=self.chat_session_index()else{return;};
+        let service=self.running&&self.running_port.is_some();
+        if !service{ui.horizontal(|ui|{ui.label(RichText::new("本地服务未启动，启动后才能发送消息").size(10.0).color(ORANGE));if ui.small_button("启动服务").clicked(){self.start();}});}
+        if !self.chat_attachments.is_empty(){
+            let mut remove=None;
+            ui.horizontal_wrapped(|ui|{
+                for(index,attachment)in self.chat_attachments.iter().enumerate(){
+                    let bytes=chat_attachment_bytes(&mut self.chat_images,attachment);
+                    egui::Frame::none().fill(PANEL_ALT).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(6.0)).inner_margin(egui::Margin::same(4.0)).show(ui,|ui|{
+                        ui.add(egui::Image::from_bytes(chat_attachment_uri(attachment),bytes).max_width(72.0).max_height(72.0).rounding(egui::Rounding::same(4.0)));
+                        if ui.small_button("×").on_hover_text(&attachment.name).clicked(){remove=Some(index);}
+                    });
+                }
+            });
+            if let Some(index)=remove{if index<self.chat_attachments.len(){self.chat_attachments.remove(index);}}
+        }
+        ui.horizontal(|ui|{
+            if ui.button("＋ 图片").clicked(){if let Some(paths)=rfd::FileDialog::new().add_filter("图片",&["png","jpg","jpeg","webp","gif","bmp"]).pick_files(){for path in paths{self.add_chat_image_path(&path);}}}
+            if !self.chat_attachments.is_empty(){ui.label(RichText::new(format!("{} 张图片 · 已压缩",self.chat_attachments.len())).size(9.0).color(MUTED));}
+            ui.label(RichText::new("可拖入图片").size(9.0).color(MUTED));
+        });
+        let input_id=egui::Id::new("chat_input_field");
+        let enter=ui.memory(|memory|memory.has_focus(input_id))&&ui.input_mut(|input|input.consume_key(egui::Modifiers::NONE,egui::Key::Enter));
+        ui.add(egui::TextEdit::multiline(&mut self.chat_input).id_source(input_id).desired_rows(3).desired_width(f32::INFINITY).hint_text("输入消息… Enter 发送，Shift+Enter 换行"));
+        let generating=self.chat_generating.is_some();
+        let can_send=service&&!generating&&(!self.chat_input.trim().is_empty()||!self.chat_attachments.is_empty());
+        let mut send=false;let mut cancel=false;
+        ui.horizontal(|ui|{
+            if generating{if ui.button("■ 停止").clicked(){cancel=true;}}else if ui.add_enabled(can_send,egui::Button::new(RichText::new("发送").strong())).clicked(){send=true;}
+            if !self.chat_attachments.is_empty(){let model=&self.chat_sessions[index].model;match model_vision_known(&self.config,model){Some(false)=>ui.label(RichText::new("当前模型可能不支持视觉，建议选择标记“视觉”的模型或 auto").size(9.0).color(ORANGE)),_=>ui.label(RichText::new("auto 会优先选择视觉模型").size(9.0).color(MUTED))};}
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(format!("{} · 服务{}",truncate_text(&self.chat_sessions[index].model,24),if service{"在线"}else{"未启动"})).size(9.0).color(MUTED));});
+        });
+        if send||(enter&&can_send){self.chat_send(ui.ctx());}
+        if cancel{self.cancel_chat();}
+    }
+    fn chat_dialogs(&mut self,ctx:&egui::Context){
+        if let Some(id)=self.chat_rename_id.clone(){
+            let mut apply=false;let mut cancel=false;
+            egui::Window::new("重命名对话").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{
+                ui.add(egui::TextEdit::singleline(&mut self.chat_rename_text).desired_width(320.0));
+                ui.horizontal(|ui|{if ui.button("取消").clicked(){cancel=true;}if ui.button("保存").clicked(){apply=true;}});
+            });
+            if apply{let title=self.chat_rename_text.trim().to_string();if !title.is_empty(){if let Some(session)=self.chat_sessions.iter_mut().find(|session|session.id==id){session.title=title;session.updated_at=Utc::now();}self.save_chats();}self.chat_rename_id=None;}
+            if cancel{self.chat_rename_id=None;}
+        }
+        if let Some(id)=self.chat_delete_id.clone(){
+            let mut confirm=false;let mut cancel=false;
+            egui::Window::new("删除对话").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{
+                let title=self.chat_sessions.iter().find(|session|session.id==id).map(|session|session.title.as_str()).unwrap_or("该对话");
+                ui.label(format!("确定删除「{title}」吗？此操作不可撤销。"));
+                ui.horizontal(|ui|{if ui.button("取消").clicked(){cancel=true;}if ui.button("删除").clicked(){confirm=true;}});
+            });
+            if confirm{self.delete_chat_session(&id);self.chat_delete_id=None;}
+            if cancel{self.chat_delete_id=None;}
+        }
+    }
+}
+fn find_chat_message<'a>(sessions:&'a mut [ChatSession],session_id:&str,message_id:&str)->Option<&'a mut ChatMessage>{let session=sessions.iter_mut().find(|session|session.id==session_id)?;session.messages.iter_mut().find(|message|message.id==message_id)}
+fn chat_session_title(text:&str,has_images:bool)->String{let text=text.trim().replace('\n'," ");if !text.is_empty(){truncate_text(&text,28)}else if has_images{"图片对话".into()}else{"新对话".into()}}
+fn render_chat_message(ui:&mut egui::Ui,message:&ChatMessage,cache:&mut CommonMarkCache,images:&mut HashMap<String,Arc<[u8]>>){
+    let is_user=message.role=="user";
+    egui::Frame::none().fill(if is_user{Color32::from_rgb(26,38,55)}else{PANEL_ALT}).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(10.0)).inner_margin(egui::Margin::symmetric(14.0,10.0)).show(ui,|ui|{
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui|{
+            ui.label(RichText::new(if is_user{"你"}else{"助手"}).size(10.0).color(if is_user{BLUE}else{GREEN}));
+            if !message.model.is_empty(){ui.label(RichText::new(truncate_text(&message.model,34)).size(9.0).color(MUTED));}
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(message.at.with_timezone(&Local).format("%H:%M").to_string()).size(9.0).color(MUTED));});
+        });
+        for attachment in &message.attachments{
+            let bytes=chat_attachment_bytes(images,attachment);let uri=chat_attachment_uri(attachment);
+            ui.add(egui::Image::from_bytes(uri,bytes).max_width(360.0).max_height(240.0).rounding(egui::Rounding::same(6.0)));
+            ui.label(RichText::new(&attachment.name).size(9.0).color(MUTED));
+        }
+        if !message.text.is_empty(){let width=(ui.available_width()-16.0).clamp(120.0,640.0)as usize;egui_commonmark::CommonMarkViewer::new(("chat-message",message.id.as_str())).max_image_width(Some(width)).show(ui,cache,&message.text);}
+        if message.streaming{ui.label(RichText::new("正在生成…").size(9.5).color(ORANGE));}
+        if !message.error.is_empty(){ui.label(RichText::new(&message.error).size(10.0).color(RED));}
+    });
+    ui.add_space(8.0);
 }
 fn csv(s:&str)->String{s.replace('"',"\"\"").replace('\n'," ").replace('\r'," ")}
 impl eframe::App for App{
 fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
     ctx.set_visuals(egui::Visuals::dark());let mut st=(*ctx.style()).clone();st.visuals.window_fill=PANEL;st.visuals.panel_fill=BG;st.visuals.extreme_bg_color=Color32::from_rgb(13,19,29);st.visuals.widgets.inactive.bg_fill=PANEL_ALT;st.visuals.widgets.hovered.bg_fill=Color32::from_rgb(35,47,67);st.visuals.selection.bg_fill=BLUE;st.spacing.item_spacing=Vec2::new(10.0,10.0);ctx.set_style(st);
+    self.poll_chat_events();
     if self.start_minimized{self.start_minimized=false;if self.tray.is_some(){self.hidden_to_tray=true;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));}}
     if let Some(ids)=self.tray_ids.clone(){while let Ok(event_id)=self.tray_events.try_recv(){if event_id==ids[0]{self.hidden_to_tray=false;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}else if event_id==ids[1]{self.hidden_to_tray=true;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));}else if event_id==ids[2]{if !self.running{self.start();}}else if event_id==ids[3]{if self.running{self.stop();}}else if event_id==ids[4]{self.hidden_to_tray=false;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));self.confirm_exit=true;}}}
     if ctx.input(|i|i.viewport().close_requested())&&!self.confirm_exit{ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);if self.config.minimize_to_tray&&self.tray.is_some(){self.hidden_to_tray=true;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));}else{self.confirm_exit=true;}}
     if self.hidden_to_tray{ctx.request_repaint_after(Duration::from_millis(200));}
     egui::TopBottomPanel::top("top").frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(22.0,14.0))).show(ctx,|ui|{ui.horizontal(|ui|{ui.label(RichText::new("◈").size(26.0).color(BLUE));ui.vertical(|ui|{ui.label(RichText::new("LLM ROUTER").strong().color(TEXT));ui.label(RichText::new("智能模型路由 · 故障自动切换").size(11.0).color(MUTED));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(format!("● {}",if self.running{"服务在线"}else{"服务已停止"})).color(if self.running{GREEN}else{MUTED}));let b=if self.running{"■ 停止服务"}else{"▶ 启动服务"};if ui.button(b).clicked(){if self.running{self.stop()}else{self.start()}}});});});
-    egui::SidePanel::left("nav").resizable(false).exact_width(200.0).frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(14.0,18.0))).show(ctx,|ui|{ui.label(RichText::new("工作台").size(11.0).color(MUTED));nav(ui,&mut self.page,Page::Overview,"▦","总览面板");nav(ui,&mut self.page,Page::Providers,"◉","供应商与模型");nav(ui,&mut self.page,Page::Activity,"≋","路由记录");nav(ui,&mut self.page,Page::Settings,"⚙","安全与设置");ui.add_space(20.0);ui.separator();ui.label(RichText::new(&self.status).size(10.0).color(if self.running{GREEN}else{MUTED}));ui.label(RichText::new(format!("{} 个供应商",self.config.providers.iter().filter(|p|p.enabled).count())).size(10.0).color(MUTED));});
-    egui::CentralPanel::default().frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(22.0))).show(ctx,|ui|{egui::ScrollArea::vertical().auto_shrink([false;2]).show(ui,|ui|match self.page{Page::Overview=>self.overview(ui),Page::Providers=>self.providers(ui),Page::Activity=>self.activity(ui),Page::Settings=>self.settings(ui)});});
+    egui::SidePanel::left("nav").resizable(false).exact_width(200.0).frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(14.0,18.0))).show(ctx,|ui|{ui.label(RichText::new("工作台").size(11.0).color(MUTED));nav(ui,&mut self.page,Page::Chat,"AI","AI 对话");nav(ui,&mut self.page,Page::Overview,"▦","总览面板");nav(ui,&mut self.page,Page::Providers,"◉","供应商与模型");nav(ui,&mut self.page,Page::Activity,"≋","路由记录");nav(ui,&mut self.page,Page::Settings,"⚙","安全与设置");ui.add_space(20.0);ui.separator();ui.label(RichText::new(&self.status).size(10.0).color(if self.running{GREEN}else{MUTED}));ui.label(RichText::new(format!("{} 个供应商",self.config.providers.iter().filter(|p|p.enabled).count())).size(10.0).color(MUTED));});
+    egui::CentralPanel::default().frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(22.0))).show(ctx,|ui|{if self.page==Page::Chat{self.chat(ui);}else{egui::ScrollArea::vertical().auto_shrink([false;2]).show(ui,|ui|match self.page{Page::Chat=>{},Page::Overview=>self.overview(ui),Page::Providers=>self.providers(ui),Page::Activity=>self.activity(ui),Page::Settings=>self.settings(ui)});}});
     if self.edit{self.editor(ctx);}if self.confirm_exit{egui::Window::new("退出确认").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{ui.label("退出将停止本地路由服务。确定继续吗？");ui.horizontal(|ui|{if ui.button("取消").clicked(){self.confirm_exit=false;}if ui.button("停止服务并退出").clicked(){self.stop();ctx.send_viewport_cmd(egui::ViewportCommand::Close);}});});}
     let catalog_result=self.model_fetch_rx.as_ref().and_then(|rx|rx.try_recv().ok());if let Some((provider_id,result))=catalog_result{self.model_fetch_rx=None;if self.edit_provider.id==provider_id{match result{Ok(models)=>{let free=models.iter().filter(|(_,info)|info.free).count();self.model_fetch_status=format!("获取到 {} 个模型，其中 {} 个识别为免费",models.len(),free);self.model_catalog=models;},Err(e)=>self.model_fetch_status=format!("获取模型失败：{e}")}}}
     let test_result=self.test_rx.as_ref().and_then(|rx|rx.try_recv().ok());if let Some(msg)=test_result{self.test_status=msg;self.test_rx=None;}
     let enrichment_result=self.enrich_rx.as_ref().and_then(|rx|rx.try_recv().ok());if let Some(result)=enrichment_result{self.enrich_rx=None;match result{Ok(outcome)=>{let applied=self.apply_enrichment(outcome.updates);let total=outcome.total;let message=if applied==0{"AI 未补全新字段".to_string()}else{format!("AI 补全 {applied}/{total} 个模型（使用 {}）",outcome.used)};let message=if outcome.unresolved>0{format!("{message}；{} 个模型暂无结果",outcome.unresolved)}else{message};self.enrich_status=message.clone();self.toast=Some((message,7.0));},Err(error)=>{self.enrich_status=format!("补全失败：{error}");self.toast=Some((self.enrich_status.clone(),7.0));}}}
     if let Some((msg,t))=&mut self.toast{egui::Area::new("toast".into()).anchor(egui::Align2::RIGHT_BOTTOM,egui::vec2(-20.0,-18.0)).show(ctx,|ui|{egui::Frame::none().fill(PANEL_ALT).stroke(Stroke::new(1.0_f32,LINE)).rounding(egui::Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(14.0,10.0)).show(ui,|ui|{ui.label(msg.as_str());});});*t-=ctx.input(|i|i.unstable_dt);if *t<=0.0{self.toast=None;}}
-    ctx.request_repaint_after(Duration::from_millis(800));
+    if self.chat_generating.is_some(){ctx.request_repaint_after(Duration::from_millis(80));}else{ctx.request_repaint_after(Duration::from_millis(800));}
 }
 }
 fn nav(ui:&mut egui::Ui,page:&mut Page,to:Page,icon:&str,title:&str){let selected=*page==to;let r=egui::Frame::none().fill(if selected{Color32::from_rgb(31,47,70)}else{BG}).rounding(egui::Rounding::same(7.0)).inner_margin(egui::Margin::symmetric(11.0,9.0)).show(ui,|ui|{ui.set_width(ui.available_width());ui.horizontal(|ui|{ui.label(RichText::new(icon).color(if selected{BLUE}else{MUTED}));ui.label(RichText::new(title).color(if selected{TEXT}else{MUTED}));});}).response;if r.interact(egui::Sense::click()).clicked(){*page=to;}}
@@ -774,8 +1081,8 @@ impl App{
     }
     fn editor(&mut self,ctx:&egui::Context){let mut save=false;let mut cancel=false;let mut add_models=Vec::<(String,ModelInfo)>::new();let screen=ctx.screen_rect();let max_width=(screen.width()-24.0).max(320.0);let max_height=(screen.height()-24.0).max(240.0);egui::Window::new(if self.edit_index.is_some(){"编辑供应商"}else{"添加供应商"}).collapsible(false).resizable(true).default_width(max_width.min(560.0)).max_width(max_width).max_height(max_height).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{ui.set_min_width((max_width-32.0).min(470.0).max(260.0));egui::ScrollArea::vertical().id_source("provider_editor_form_scroll").max_height((max_height-64.0).max(160.0)).auto_shrink([false,false]).show(ui,|ui|{form(ui,"供应商名称",&mut self.edit_provider.name,"OpenAI / DeepSeek");form(ui,"Base URL",&mut self.edit_provider.base_url,"API 根地址");let protocol_before=self.edit_provider.protocol.clone();ui.horizontal_wrapped(|ui|{ui.label("上游协议");egui::ComboBox::from_id_source("upstream_protocol").selected_text(&self.edit_provider.protocol).show_ui(ui,|ui|{ui.selectable_value(&mut self.edit_provider.protocol,"OpenAI-compatible".to_owned(),"OpenAI-compatible");ui.selectable_value(&mut self.edit_provider.protocol,"Anthropic".to_owned(),"Anthropic Messages");ui.selectable_value(&mut self.edit_provider.protocol,"Gemini".to_owned(),"Google Gemini");});});if protocol_before!=self.edit_provider.protocol{match self.edit_provider.protocol.as_str(){"Anthropic"=>{if self.edit_provider.base_url.contains("openai.com"){self.edit_provider.base_url="https://api.anthropic.com".into();}self.edit_provider.chat_path="/v1/messages".into();},"Gemini"=>{if self.edit_provider.base_url.contains("openai.com")||self.edit_provider.base_url.contains("anthropic.com"){self.edit_provider.base_url="https://generativelanguage.googleapis.com/v1beta".into();}self.edit_provider.chat_path="/chat/completions".into();},_=>{if self.edit_provider.base_url.contains("anthropic.com")||self.edit_provider.base_url.contains("generativelanguage.googleapis.com"){self.edit_provider.base_url="https://api.openai.com/v1".into();}self.edit_provider.chat_path="/chat/completions".into();}}}ui.label(RichText::new(match self.edit_provider.protocol.as_str(){"Anthropic"=>"Base URL 示例：https://api.anthropic.com","Gemini"=>"Base URL 示例：https://generativelanguage.googleapis.com/v1beta",_=>"Base URL 示例：https://api.openai.com/v1"}).size(10.0).color(MUTED));form(ui,"自定义 Chat 路径",&mut self.edit_provider.chat_path,"OpenAI: /chat/completions · Anthropic 默认 /v1/messages");ui.label("上游 API Key（保存至系统凭据库）");ui.horizontal_wrapped(|ui|{ui.add(egui::TextEdit::singleline(&mut self.edit_provider.api_key).password(!self.show_key).desired_width(f32::INFINITY));ui.checkbox(&mut self.show_key,"显示");});ui.label("模型 ID（每行一个；请按供应商控制台填写）");ui.add(egui::TextEdit::multiline(&mut self.edit_models).desired_rows(4).desired_width(f32::INFINITY).hint_text("例如：deepseek-chat 或供应商提供的模型 ID"));let mut add_free=false;let free_count=self.model_catalog.iter().filter(|(_,info)|info.free).count();ui.horizontal_wrapped(|ui|{if ui.button("获取模型列表").clicked(){self.fetch_model_list();}if ui.add_enabled(free_count>0,egui::Button::new(format!("一键添加 {} 个免费模型",free_count))).clicked(){add_free=true;}ui.label(RichText::new(&self.model_fetch_status).size(10.0).color(MUTED));});if !self.model_catalog.is_empty(){egui::CollapsingHeader::new(format!("发现的模型（{}）",self.model_catalog.len())).default_open(true).show(ui,|ui|{egui::ScrollArea::vertical().max_height(160.0).show(ui,|ui|{for(id,info)in &self.model_catalog{ui.horizontal_wrapped(|ui|{let context=info.context_length.map(|n|format!("{}k ctx",n/1000)).unwrap_or_else(||"ctx 未知".into());let prices=match(info.input_price_per_million,info.output_price_per_million){(Some(i),Some(o))=>format!("${i:.4}/${o:.4} 每 1M"),_=>"价格未知".into()};ui.label(RichText::new(format!("{} · {} · {} · {} · {}",id,if info.free{"免费"}else{"付费/未知"},context,prices,info.capabilities.join("/"))).size(10.0).color(if info.free{GREEN}else{MUTED}));let already=self.edit_models.lines().any(|line|line.trim()==id.as_str());if ui.add_enabled(!already,egui::Button::new(if already{"已加入"}else{"添加"})).clicked(){add_models.push((id.clone(),info.clone()));}});}});});}if add_free{add_models.extend(self.model_catalog.iter().filter(|(_,info)|info.free).cloned());}ui.label("自定义 Header JSON");ui.add(egui::TextEdit::multiline(&mut self.edit_provider.headers_json).desired_rows(3).desired_width(f32::INFINITY));ui.horizontal_wrapped(|ui|{ui.label("认证 Header");ui.text_edit_singleline(&mut self.edit_provider.auth_header);ui.label("前缀");ui.text_edit_singleline(&mut self.edit_provider.auth_prefix);});form(ui,"HTTP/SOCKS proxy（可选）",&mut self.edit_provider.proxy_url,"http://127.0.0.1:7890");ui.horizontal_wrapped(|ui|{ui.label("输入价 / 1M");ui.add(egui::DragValue::new(&mut self.edit_provider.input_price_per_million).speed(0.0001).clamp_range(0.0..=10000.0));ui.label("输出价 / 1M");ui.add(egui::DragValue::new(&mut self.edit_provider.output_price_per_million).speed(0.0001).clamp_range(0.0..=10000.0));});ui.horizontal_wrapped(|ui|{ui.checkbox(&mut self.edit_provider.enabled,"启用供应商");ui.label("回退层级");egui::ComboBox::from_id_source("provider_fallback_tier").selected_text(tier_label(match self.edit_provider.fallback_tier.as_str(){"budget"=>1,"free"=>2,_=>0})).show_ui(ui,|ui|{ui.selectable_value(&mut self.edit_provider.fallback_tier,"primary".to_owned(),"首选层");ui.selectable_value(&mut self.edit_provider.fallback_tier,"budget".to_owned(),"经济层");ui.selectable_value(&mut self.edit_provider.fallback_tier,"free".to_owned(),"免费兜底");});});ui.horizontal_wrapped(|ui|{ui.label("本自然月 Token 额度（0=未设置）");ui.add(egui::DragValue::new(&mut self.edit_provider.monthly_token_quota).clamp_range(0..=u64::MAX));});ui.horizontal_wrapped(|ui|{if ui.button("取消").clicked(){cancel=true;}if ui.button("测试连接").clicked(){self.test_provider(self.edit_provider.clone());}if ui.button(RichText::new("保存供应商").strong()).clicked(){save=true;}});});});for(id,info)in add_models{self.append_catalog_model(&id,&info);}if save{self.save_editor();}if cancel{self.edit=false;}}
 }
-fn configure_fonts(ctx:&egui::Context){let mut candidates=Vec::<PathBuf>::new();#[cfg(target_os="windows")] {let root=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from(r"C:\Windows"));for name in ["msyh.ttc","msyh.ttf","simhei.ttf","simsun.ttc","simsun.ttf"]{candidates.push(root.join("Fonts").join(name));}}#[cfg(target_os="macos")] {for name in ["/System/Library/Fonts/PingFang.ttc","/System/Library/Fonts/STHeiti Light.ttc"]{candidates.push(PathBuf::from(name));}}#[cfg(target_os="linux")] {for name in ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"]{candidates.push(PathBuf::from(name));}}if let Some(path)=candidates.iter().find(|path|path.is_file()){if let Ok(data)=fs::read(path){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("cjk-fallback".to_owned(),egui::FontData::from_owned(data));for family in [egui::FontFamily::Proportional,egui::FontFamily::Monospace]{fonts.families.entry(family).or_default().push("cjk-fallback".to_owned());}ctx.set_fonts(fonts);}}}
-fn main()->eframe::Result<()>{let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1180.0,800.0]).with_min_inner_size([900.0,620.0]).with_title("LLM Router · 智能模型路由"),..Default::default()};eframe::run_native("LLM Router",options,Box::new(|cc|{configure_fonts(&cc.egui_ctx);Box::new(App::new(cc.egui_ctx.clone()))}))}
+fn configure_fonts(ctx:&egui::Context){let mut candidates=Vec::<PathBuf>::new();let mut symbols=Vec::<PathBuf>::new();#[cfg(target_os="windows")] {let root=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from(r"C:\Windows"));for name in ["msyh.ttc","msyh.ttf","simhei.ttf","simsun.ttc","simsun.ttf"]{candidates.push(root.join("Fonts").join(name));}for name in ["seguisym.ttf","seguiemj.ttf"]{symbols.push(root.join("Fonts").join(name));}}#[cfg(target_os="macos")] {for name in ["/System/Library/Fonts/PingFang.ttc","/System/Library/Fonts/STHeiti Light.ttc"]{candidates.push(PathBuf::from(name));}for name in ["/System/Library/Fonts/Apple Symbols.ttf","/System/Library/Fonts/Supplemental/Apple Symbols.ttf"]{symbols.push(PathBuf::from(name));}}#[cfg(target_os="linux")] {for name in ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"]{candidates.push(PathBuf::from(name));}for name in ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf","/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf"]{symbols.push(PathBuf::from(name));}}let cjk=candidates.into_iter().find(|path|path.is_file()).and_then(|path|fs::read(path).ok());let symbol=symbols.into_iter().find(|path|path.is_file()).and_then(|path|fs::read(path).ok());if cjk.is_none()&&symbol.is_none(){return;}let mut fonts=egui::FontDefinitions::default();let mut fallbacks=Vec::new();if let Some(data)=cjk{fonts.font_data.insert("cjk-fallback".to_owned(),egui::FontData::from_owned(data));fallbacks.push("cjk-fallback".to_owned());}if let Some(data)=symbol{fonts.font_data.insert("symbol-fallback".to_owned(),egui::FontData::from_owned(data));fallbacks.push("symbol-fallback".to_owned());}for family in [egui::FontFamily::Proportional,egui::FontFamily::Monospace]{let list=fonts.families.entry(family).or_default();for name in &fallbacks{list.push(name.clone());}}ctx.set_fonts(fonts);}
+fn main()->eframe::Result<()>{let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1180.0,800.0]).with_min_inner_size([900.0,620.0]).with_title("LLM Router · 智能模型路由"),..Default::default()};eframe::run_native("LLM Router",options,Box::new(|cc|{configure_fonts(&cc.egui_ctx);egui_extras::install_image_loaders(&cc.egui_ctx);Box::new(App::new(cc.egui_ctx.clone()))}))}
 
 #[cfg(test)]
 mod tests{
@@ -805,7 +1112,7 @@ mod tests{
     async fn mock_bad_upstream()->Response{api_response(StatusCode::BAD_REQUEST,json!({"error":{"message":"model does not support chat"}}))}
     async fn mock_slow_upstream()->Response{tokio::time::sleep(Duration::from_secs(2)).await;api_response(StatusCode::OK,json!({"choices":[{"index":0,"message":{"role":"assistant","content":"slow"},"finish_reason":"stop"}]}))}
     async fn mock_enrichment()->Json<Value>{let content=json!({"models":[{"provider":"Target","id":"target-model","context_length":131072,"input_price_per_million":0.2,"output_price_per_million":0.8,"capabilities":["文本","工具调用"]}]}).to_string();Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20}}))}
-    fn mock_upstream()->Router{Router::new().route("/chat/completions",post(mock_chat)).route("/v1/messages",post(mock_anthropic))}
+    fn mock_upstream()->Router{Router::new().route("/chat/completions",post(mock_chat)).route("/v1/chat/completions",post(mock_chat)).route("/v1/messages",post(mock_anthropic))}
     fn mock_variants()->Router{Router::new().route("/a/chat/completions",post(mock_ok_a)).route("/b/chat/completions",post(mock_ok_b)).route("/bad/chat/completions",post(mock_bad_upstream)).route("/slow/chat/completions",post(mock_slow_upstream)).route("/enrich/chat/completions",post(mock_enrichment))}
     fn routed_provider(name:&str,base_url:&str,model:&str,path:&str)->Provider{let mut p=provider(name,base_url,&[model],"OpenAI-compatible");p.chat_path=path.into();p}
 
@@ -1239,5 +1546,101 @@ mod tests{
         assert_eq!(candidates.len(),1);
         assert_eq!(candidates[0].0.name,"A");
         assert_eq!(candidates[0].1,"a1");
+    }
+
+    #[test]
+    fn chat_model_options_include_auto_aliases_and_whitelist(){
+        let mut config=config_with(vec![provider("P","http://127.0.0.1:1",&["m1","m2"],"OpenAI-compatible")]);
+        config.model_aliases.insert("fast".into(),vec!["m1".into()]);
+        let options=chat_model_options(&config);
+        assert!(options.contains(&"auto".to_string()));
+        assert!(options.contains(&"fast".to_string()));
+        assert!(options.contains(&"m1".to_string()));
+        config.allowed_models=vec!["m1".into()];
+        assert_eq!(chat_model_options(&config),vec!["m1".to_string()]);
+    }
+
+    #[test]
+    fn image_parts_are_detected_and_converted(){
+        let payload=json!({"messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]});
+        assert!(payload_has_images(&payload));
+        assert!(!payload_has_images(&json!({"messages":[{"role":"user","content":"look"}]})));
+        let anthropic=provider("A","http://127.0.0.1:1",&["vision-model"],"Anthropic");
+        let out=protocol_payload(&anthropic,"vision-model",&payload);
+        let blocks=out["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"],"text");
+        assert_eq!(blocks[1]["type"],"image");
+        assert_eq!(blocks[1]["source"]["media_type"],"image/png");
+        assert_eq!(blocks[1]["source"]["data"],"AAAA");
+        let gemini=provider("G","http://127.0.0.1:1",&["vision-model"],"Gemini");
+        let out=protocol_payload(&gemini,"vision-model",&payload);
+        let parts=out["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["text"],"look");
+        assert_eq!(parts[1]["inlineData"]["mimeType"],"image/png");
+        assert_eq!(parts[1]["inlineData"]["data"],"AAAA");
+    }
+
+    #[test]
+    fn chat_message_content_encodes_attachments(){
+        let message=ChatMessage{role:"user".into(),text:"look".into(),attachments:vec![ChatAttachment{id:"a".into(),name:"x".into(),mime:"image/jpeg".into(),data:"AAAA".into()}],..Default::default()};
+        let content=chat_message_content(&message);
+        assert_eq!(content[0]["type"],"text");
+        assert_eq!(content[1]["image_url"]["url"],"data:image/jpeg;base64,AAAA");
+    }
+
+    #[test]
+    fn vision_candidates_filter_known_text_models(){
+        let text=provider("Text","http://127.0.0.1:1",&["t"],"OpenAI-compatible");
+        let mut vision=provider("Vision","http://127.0.0.1:1",&["v"],"OpenAI-compatible");
+        vision.model_info.insert("v".into(),ModelInfo{capabilities:vec!["视觉".into()],source:"provider".into(),..Default::default()});
+        let candidates=vec![(text,"t".to_string()),(vision,"v".to_string())];
+        let filtered=vision_candidates(&candidates);
+        assert_eq!(filtered.len(),1);
+        assert_eq!(filtered[0].0.name,"Vision");
+    }
+
+    #[test]
+    fn chat_sse_parser_handles_delta_and_done(){
+        let value=json!({"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]});
+        match parse_chat_sse(&value.to_string()){Some(ChatStreamKind::Delta(text))=>assert_eq!(text,"hi"),_=>panic!("expected delta")}
+        assert!(matches!(parse_chat_sse("[DONE]"),Some(ChatStreamKind::Done)));
+        let error=json!({"error":{"message":"bad"}});
+        assert!(matches!(parse_chat_sse(&error.to_string()),Some(ChatStreamKind::Error(_))));
+    }
+
+    #[test]
+    fn chat_session_roundtrips_with_attachments(){
+        let mut session=ChatSession::new("auto");
+        session.messages.push(ChatMessage{role:"user".into(),text:"hi".into(),attachments:vec![ChatAttachment{id:"a".into(),name:"x.jpg".into(),mime:"image/jpeg".into(),data:"AAAA".into()}],..Default::default()});
+        let text=serde_json::to_string(&session).unwrap();
+        let restored:ChatSession=serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.model,"auto");
+        assert_eq!(restored.messages[0].attachments[0].data,"AAAA");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_request_emits_deltas_and_done(){
+        let upstream=spawn(mock_upstream()).await;
+        let port=upstream.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+        let(tx,rx)=mpsc::channel();
+        let body=json!({"model":"mock-model","messages":[{"role":"user","content":"hi"}],"stream":true});
+        chat_stream_request(port,"upstream-key".into(),body,"s1".into(),"m1".into(),tx,ChatCancel::new(),egui::Context::default()).await;
+        let mut text=String::new();let mut done=false;
+        while let Ok(event)=rx.try_recv(){match event.kind{ChatStreamKind::Delta(delta)=>text.push_str(&delta),ChatStreamKind::Done=>done=true,ChatStreamKind::Error(error)=>panic!("{error}"),ChatStreamKind::Meta(_)=>{}}}
+        assert_eq!(text,"hello");
+        assert!(done);
+    }
+
+    #[test]
+    fn image_attachment_is_compressed_and_encoded(){
+        let path=std::env::temp_dir().join(format!("llmrouter-image-{}.png",uuid::Uuid::new_v4()));
+        let image=image::RgbImage::from_fn(1200,800,|x,y|image::Rgb([(x%255)as u8,(y%255)as u8,100]));
+        image.save(&path).unwrap();
+        let attachment=load_image_attachment(&path).unwrap();
+        let bytes=base64::engine::general_purpose::STANDARD.decode(&attachment.data).unwrap();
+        let decoded=image::load_from_memory(&bytes).unwrap();
+        assert_eq!(decoded.width(),1200);
+        assert_eq!(attachment.mime,"image/jpeg");
+        let _=fs::remove_file(path);
     }
 }
