@@ -61,6 +61,7 @@ fn first_number(v:&Value,paths:&[&str])->Option<f64>{paths.iter().find_map(|path
 fn parse_model_catalog(v:&Value)->Vec<(String,ModelInfo)>{let items=v.get("data").or_else(||v.get("models")).and_then(Value::as_array);let mut out=Vec::new();if let Some(items)=items{for item in items{let raw=item.get("id").or_else(||item.get("name")).or_else(||item.get("model")).and_then(Value::as_str).unwrap_or("");if raw.is_empty(){continue;}let id=raw.strip_prefix("models/").unwrap_or(raw).to_owned();let context=first_number(item,&["/context_length","/context_window","/max_context_length","/top_provider/context_length"]).map(|n|n.max(0.0)as u64);let input_m=first_number(item,&["/input_price_per_million","/pricing/input_per_million","/pricing/input"]).or_else(||item.pointer("/pricing/prompt").and_then(number).map(|n|n*1_000_000.0));let output_m=first_number(item,&["/output_price_per_million","/pricing/output_per_million","/pricing/output"]).or_else(||item.pointer("/pricing/completion").and_then(number).map(|n|n*1_000_000.0));let mut caps=Vec::new();let descr=format!("{} {} {}",id,item.get("name").and_then(Value::as_str).unwrap_or(""),item.pointer("/architecture/modality").or_else(||item.pointer("/architecture/input_modalities")).map(Value::to_string).unwrap_or_default()).to_lowercase();let params=item.get("supported_parameters").and_then(Value::as_array).map(|a|a.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();if descr.contains("image")||descr.contains("vision")||params.iter().any(|x|*x=="image"||*x=="vision"){caps.push("视觉".into());}if descr.contains("audio")||descr.contains("speech")||descr.contains("tts"){caps.push("音频".into());}if descr.contains("embed")||descr.contains("embedding"){caps.push("向量".into());}if descr.contains("reason")||id.contains("o1")||id.contains("o3")||id.contains("r1"){caps.push("推理".into());}if descr.contains("code")||id.contains("coder"){caps.push("代码".into());}if params.iter().any(|x|*x=="tools"||*x=="tool_choice")||item.get("supports_tools").and_then(Value::as_bool)==Some(true){caps.push("工具调用".into());}if caps.is_empty(){caps.push("文本".into());}let remaining=first_number(item,&["/remaining_quota","/quota_remaining","/remaining_tokens","/limits/remaining_quota"]);let tagged_free=id.ends_with(":free")||item.get("free").and_then(Value::as_bool)==Some(true);let priced_free=matches!((input_m,output_m),(Some(i),Some(o)) if i==0.0&&o==0.0);let info=ModelInfo{context_length:context,input_price_per_million:input_m,output_price_per_million:output_m,capabilities:caps,remaining_quota:remaining,free:tagged_free||priced_free};out.push((id,info));}}out.sort_by(|a,b|a.0.cmp(&b.0));out.dedup_by(|a,b|a.0==b.0);out}
 fn model_order_keys(c:&Config)->Vec<String>{let mut valid=Vec::new();for p in &c.providers{for m in &p.models{valid.push(model_key(p,m));}}let mut out=Vec::new();for k in &c.model_pool_order{if valid.contains(k)&&!out.contains(k){out.push(k.clone());}}for k in valid{if !out.contains(&k){out.push(k);}}out}
 fn model_stats(p:&Provider,model:&str,metrics:&Metrics)->Option<(f64,f64,usize)>{let samples:Vec<&RouteEvent>=metrics.events.iter().filter(|e|e.provider==p.name&&e.model==model).take(30).collect();if samples.is_empty(){return None;}let successes=samples.iter().filter(|e|e.success).count();let latency=samples.iter().map(|e|e.latency_ms as f64).sum::<f64>()/samples.len()as f64;Some((successes as f64/samples.len()as f64,latency,samples.len()))}
+fn model_recently_failed(metrics:&Metrics,p:&Provider,model:&str)->bool{metrics.events.iter().find(|event|event.provider==p.name&&event.model==model).map(|event|!event.success&&(Utc::now()-event.at).num_seconds()<300).unwrap_or(false)}
 fn model_score(p:&Provider,model:&str,metrics:&Metrics,strategy:&str)->f64{let info=p.model_info.get(model);let(health,latency)=model_stats(p,model,metrics).map(|(h,l,_)|(h,l)).unwrap_or((0.75,2500.0));let speed=(1.0-((latency-300.0)/9700.0).clamp(0.0,1.0)).clamp(0.0,1.0);let input=info.and_then(|i|i.input_price_per_million).or_else(||if p.input_price_per_million>0.0{Some(p.input_price_per_million)}else{None});let output=info.and_then(|i|i.output_price_per_million).or_else(||if p.output_price_per_million>0.0{Some(p.output_price_per_million)}else{None});let price=if input.is_some()||output.is_some(){(1.0/(1.0+(input.unwrap_or(0.0)+output.unwrap_or(0.0))/5.0)).clamp(0.0,1.0)}else{0.5};let context=info.and_then(|i|i.context_length).map(|n|(n as f64/200_000.0).clamp(0.0,1.0)).unwrap_or(0.25);let capability=info.map(|i|(i.capabilities.len()as f64/5.0).clamp(0.2,1.0)).unwrap_or(0.2);let weights=match strategy{"fastest"=>(0.20,0.55,0.10,0.05,0.10),"reliable"=>(0.65,0.15,0.10,0.05,0.05),"cheapest"=>(0.20,0.10,0.55,0.10,0.05),"smartest"=>(0.20,0.10,0.05,0.25,0.40),_=>(0.40,0.20,0.20,0.10,0.10)};health*weights.0+speed*weights.1+price*weights.2+context*weights.3+capability*weights.4}
 fn strategy_label(strategy:&str)->&'static str{match strategy{"manual"=>"手动顺序","fastest"=>"最快优先","reliable"=>"可靠优先","cheapest"=>"最低成本","smartest"=>"能力优先",_=>"综合均衡"}}
 fn model_price_text(p:&Provider,info:&ModelInfo)->String{if info.free{return "免费".into();}let input=info.input_price_per_million.or_else(||if p.input_price_per_million>0.0{Some(p.input_price_per_million)}else{None});let output=info.output_price_per_million.or_else(||if p.output_price_per_million>0.0{Some(p.output_price_per_million)}else{None});match(input,output){(Some(i),Some(o))=>format!("${i:.4} / ${o:.4}"),(Some(i),None)=>format!("${i:.4} / 未知"),(None,Some(o))=>format!("未知 / ${o:.4}"),_=>"未知".into()}}
@@ -203,15 +204,19 @@ async fn chat(State(s):State<Shared>,headers:HeaderMap,body:axum::body::Bytes)->
  if !payload.get("messages").map(Value::is_array).unwrap_or(false){return api_response(StatusCode::BAD_REQUEST,json!({"error":{"message":"messages must be an array"}}));}
  if c.compact_json_tool_results{compact_json_tool_results(&mut payload);}
  let requested=payload.get("model").and_then(Value::as_str).unwrap_or("auto").to_string();
+ let auto_request=(requested=="auto"||requested=="router-auto")&&!c.model_aliases.contains_key(&requested);
  if !c.allowed_models.is_empty()&&!c.allowed_models.contains(&requested){return api_response(StatusCode::FORBIDDEN,json!({"error":{"message":"Model is not allowed"}}));}
  if c.rpm_limit>0{let mut q=s.request_times.lock().unwrap_or_else(|x|x.into_inner());let now=Instant::now();while q.front().map(|t|now.duration_since(*t)>=Duration::from_secs(60)).unwrap_or(false){q.pop_front();}if q.len()>=c.rpm_limit as usize{return api_response(StatusCode::TOO_MANY_REQUESTS,json!({"error":{"message":"Rate limit exceeded"}}));}q.push_back(now);}if !take_slot(&s.active,c.max_concurrent){return api_response(StatusCode::TOO_MANY_REQUESTS,json!({"error":{"message":"Concurrency limit reached"}}));}let slot=Slot(s.active.clone());
  let mut candidates:Vec<(Provider,String)>=if let Some(targets)=c.model_aliases.get(&requested){targets.iter().flat_map(|target|alias_candidates(&c,target)).collect()}else{let mut out=Vec::new();for p in c.providers.iter().filter(|p|p.enabled){for model in &p.models{if requested=="auto"||requested=="router-auto"||model==&requested{out.push((p.clone(),model.clone()));}}}out};
  if candidates.is_empty(){return api_response(StatusCode::SERVICE_UNAVAILABLE,json!({"error":{"message":"No route matches requested model"}}));}
  let routing_metrics=s.metrics.read().await.clone();if c.auto_sort_models{candidates.sort_by(|a,b|model_tier(&a.0,&a.1).cmp(&model_tier(&b.0,&b.1)).then_with(||model_score(&b.0,&b.1,&routing_metrics,&c.routing_strategy).partial_cmp(&model_score(&a.0,&a.1,&routing_metrics,&c.routing_strategy)).unwrap_or(std::cmp::Ordering::Equal)).then_with(||model_key(&a.0,&a.1).cmp(&model_key(&b.0,&b.1))));}else{let positions:BTreeMap<String,usize>=model_order_keys(&c).into_iter().enumerate().map(|(i,k)|(k,i)).collect();candidates.sort_by(|a,b|model_tier(&a.0,&a.1).cmp(&model_tier(&b.0,&b.1)).then_with(||positions.get(&model_key(&a.0,&a.1)).copied().unwrap_or(usize::MAX).cmp(&positions.get(&model_key(&b.0,&b.1)).copied().unwrap_or(usize::MAX))));}
+ if auto_request{candidates.sort_by_key(|(p,model)|model_recently_failed(&routing_metrics,p,model));}
  let first_active=candidates.iter().position(|(p,_)|!provider_cooling(&s.circuit,&p.name)).unwrap_or(candidates.len()-1);
+ let mut last_error:Option<(StatusCode,axum::body::Bytes)>=None;
  for(idx,(p,model))in candidates.iter().enumerate(){let cooling=provider_cooling(&s.circuit,&p.name);if cooling&&idx+1<candidates.len(){continue;}let is_first=idx==first_active;
   for attempt in 0..=c.max_retries{payload["model"]=json!(model);let client=client_for(&s,p);let streaming=payload.get("stream").and_then(Value::as_bool).unwrap_or(false);let upstream_payload=protocol_payload(p,model,&payload);let url=protocol_url(p,model,streaming);let timeout=Duration::from_secs(c.timeout_secs.clamp(1,600));let mut req=client.post(url).json(&upstream_payload);if !streaming{req=req.timeout(timeout);}for name in &c.forward_headers{if let Ok(h)=header::HeaderName::from_bytes(name.as_bytes()){if let Some(v)=headers.get(&h){req=req.header(h,v.clone());}}}let req=protocol_headers(p,req);let start=Instant::now();
-   match req.send().await{
+   let response=if auto_request{let attempt_timeout=Duration::from_secs(c.timeout_secs.clamp(1,20));match tokio::time::timeout(attempt_timeout,req.send()).await{Ok(response)=>response,Err(_)=>{let will_retry=attempt<c.max_retries;let label=if will_retry{"上游失败 · 重试"}else{"上游失败"};record(&s,ev(&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,attempt as u32,"等待上游响应头超时"),false,idx>first_active,is_first&&attempt==0).await;if will_retry{tokio::time::sleep(Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5)))).await;continue;}break;}}}else{req.send().await};
+   match response{
     Ok(up)=>{let status=up.status();if status.is_success(){if streaming{
      let mut rb=Response::builder().status(status);if p.protocol=="OpenAI-compatible"{for h in [header::CONTENT_TYPE,header::CACHE_CONTROL]{if let Some(v)=up.headers().get(&h){rb=rb.header(h,v.clone());}}}else{rb=rb.header(header::CONTENT_TYPE,"text/event-stream");}rb=rb.header(header::CACHE_CONTROL,"no-cache, no-transform").header("x-accel-buffering","no");
      let s2=s.clone();let pn=p.name.clone();let mn=model.clone();let rm=requested.clone();let proto=p.protocol.clone();let fallback=idx>first_active;let first=is_first&&attempt==0;let latency=start.elapsed().as_millis()as u64;let id=format!("chatcmpl-{}",uuid::Uuid::new_v4());let idle=Duration::from_secs(c.timeout_secs.clamp(1,600));let slot_guard=slot;let mut upstream=up.bytes_stream();
@@ -240,18 +245,19 @@ async fn chat(State(s):State<Shared>,headers:HeaderMap,body:axum::body::Bytes)->
       let bytes=up.bytes().await.unwrap_or_default();
       let detail=String::from_utf8_lossy(&bytes).chars().take(240).collect::<String>();
       let retry_same=status==StatusCode::TOO_MANY_REQUESTS||status.is_server_error()||status==StatusCode::REQUEST_TIMEOUT;
-      let failover=retry_same||status==StatusCode::UNAUTHORIZED||status==StatusCode::FORBIDDEN;
       let will_retry=retry_same&&attempt<c.max_retries;
-      let label=if will_retry{"上游失败 · 重试"}else if status==StatusCode::UNAUTHORIZED||status==StatusCode::FORBIDDEN{"上游拒绝"}else if failover{"上游失败"}else{"请求失败"};
+      let label=if will_retry{"上游失败 · 重试"}else if status==StatusCode::UNAUTHORIZED||status==StatusCode::FORBIDDEN{"上游拒绝"}else if retry_same{"上游失败"}else{"请求失败"};
       record(&s,ev(&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,attempt as u32,&detail),false,idx>first_active,is_first&&attempt==0).await;
+      let final_status=if status==StatusCode::UNAUTHORIZED||status==StatusCode::FORBIDDEN{StatusCode::BAD_GATEWAY}else{status};
+      last_error=Some((final_status,bytes));
       if will_retry{let delay=retry_after.map(|seconds|Duration::from_secs(seconds.min(60))).unwrap_or_else(||Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5))));tokio::time::sleep(delay).await;continue;}
-      if !failover{return Response::builder().status(status).header(header::CONTENT_TYPE,"application/json").body(Body::from(bytes)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"upstream error"})));}
       break;
     }
     Err(e)=>{let will_retry=attempt<c.max_retries;let label=if will_retry{"连接失败 · 重试"}else{"连接失败"};record(&s,ev(&requested,&p.name,model,label,start.elapsed().as_millis()as u64,0,0,attempt as u32,&e.to_string()),false,idx>first_active,is_first&&attempt==0).await;if will_retry{tokio::time::sleep(Duration::from_millis(120u64.saturating_mul(1u64<<attempt.min(5)))).await;continue;}break;}
    }
   }
  }
+ if let Some((status,bytes))=last_error{return Response::builder().status(status).header(header::CONTENT_TYPE,"application/json").body(Body::from(bytes)).unwrap_or_else(|_|api_response(StatusCode::BAD_GATEWAY,json!({"error":"upstream error"})));}
 drop(slot);api_response(StatusCode::BAD_GATEWAY,json!({"error":{"message":"All upstream routes failed","type":"upstream_unavailable"}}))}
 fn set_login_start(enabled:bool)->Result<(),String>{
  let exe=std::env::current_exe().map_err(|e|e.to_string())?;
@@ -487,7 +493,13 @@ mod tests{
         api_response(StatusCode::OK,json!({"id":"mock","object":"chat.completion","created":0,"model":model,"choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}))
     }
     async fn mock_anthropic()->Json<Value>{Json(json!({"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[{"type":"text","text":"hi"},{"type":"tool_use","id":"tu_1","name":"lookup","input":{"a":1}}],"stop_reason":"tool_use","usage":{"input_tokens":5,"cache_read_input_tokens":2,"output_tokens":7}}))}
+    async fn mock_ok_a()->Json<Value>{Json(json!({"id":"a","object":"chat.completion","model":"a-model","choices":[{"index":0,"message":{"role":"assistant","content":"A"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))}
+    async fn mock_ok_b()->Json<Value>{Json(json!({"id":"b","object":"chat.completion","model":"b-model","choices":[{"index":0,"message":{"role":"assistant","content":"B"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))}
+    async fn mock_bad_upstream()->Response{api_response(StatusCode::BAD_REQUEST,json!({"error":{"message":"model does not support chat"}}))}
+    async fn mock_slow_upstream()->Response{tokio::time::sleep(Duration::from_secs(2)).await;api_response(StatusCode::OK,json!({"choices":[{"index":0,"message":{"role":"assistant","content":"slow"},"finish_reason":"stop"}]}))}
     fn mock_upstream()->Router{Router::new().route("/chat/completions",post(mock_chat)).route("/v1/messages",post(mock_anthropic))}
+    fn mock_variants()->Router{Router::new().route("/a/chat/completions",post(mock_ok_a)).route("/b/chat/completions",post(mock_ok_b)).route("/bad/chat/completions",post(mock_bad_upstream)).route("/slow/chat/completions",post(mock_slow_upstream))}
+    fn routed_provider(name:&str,base_url:&str,model:&str,path:&str)->Provider{let mut p=provider(name,base_url,&[model],"OpenAI-compatible");p.chat_path=path.into();p}
 
     #[tokio::test]
     async fn rejects_invalid_json_and_non_object_bodies(){
@@ -694,5 +706,66 @@ mod tests{
         config.providers.pop();
         config.listen_port=80;
         assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn model_recently_failed_uses_latest_event(){
+        let p=provider("A","http://127.0.0.1:1",&["m"],"OpenAI-compatible");
+        let mut metrics=Metrics::default();
+        assert!(!model_recently_failed(&metrics,&p,"m"));
+        metrics.events.push(RouteEvent{at:Utc::now()-chrono::Duration::minutes(10),provider:"A".into(),model:"m".into(),status:"上游失败".into(),success:false,..Default::default()});
+        assert!(!model_recently_failed(&metrics,&p,"m"));
+        metrics.events.insert(0,RouteEvent{at:Utc::now(),provider:"A".into(),model:"m".into(),status:"上游失败".into(),success:false,..Default::default()});
+        assert!(model_recently_failed(&metrics,&p,"m"));
+        metrics.events.insert(0,RouteEvent{at:Utc::now(),provider:"A".into(),model:"m".into(),status:"成功".into(),success:true,..Default::default()});
+        assert!(!model_recently_failed(&metrics,&p,"m"));
+    }
+
+    #[tokio::test]
+    async fn auto_falls_over_on_non_retryable_upstream_error(){
+        let upstream=spawn(mock_variants()).await;
+        let config=config_with(vec![routed_provider("Bad",&upstream,"bad-model","/bad/chat/completions"),routed_provider("Good",&upstream,"good-model","/b/chat/completions")]);
+        let (base,_)=spawn_app(config).await;
+        let response=reqwest::Client::new().post(format!("{base}/v1/chat/completions")).json(&json!({"model":"auto","messages":[{"role":"user","content":"hi"}]})).send().await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(response.headers().get("x-routed-via").and_then(|value|value.to_str().ok()),Some("Good/good-model"));
+    }
+
+    #[tokio::test]
+    async fn auto_returns_last_upstream_error_when_all_candidates_fail(){
+        let upstream=spawn(mock_variants()).await;
+        let (base,_)=spawn_app(config_with(vec![routed_provider("Bad",&upstream,"bad-model","/bad/chat/completions")])).await;
+        let response=reqwest::Client::new().post(format!("{base}/v1/chat/completions")).json(&json!({"model":"auto","messages":[{"role":"user","content":"hi"}]})).send().await.unwrap();
+        assert_eq!(response.status(),StatusCode::BAD_REQUEST);
+        let body=response.text().await.unwrap();
+        assert!(body.contains("model does not support chat"),"{body}");
+    }
+
+    #[tokio::test]
+    async fn auto_deprioritizes_recently_failed_models(){
+        let upstream=spawn(mock_variants()).await;
+        let (base,shared)=spawn_app(config_with(vec![routed_provider("A",&upstream,"a-model","/a/chat/completions"),routed_provider("B",&upstream,"b-model","/b/chat/completions")])).await;
+        let client=reqwest::Client::new();
+        let body=json!({"model":"auto","messages":[{"role":"user","content":"hi"}]});
+        let url=format!("{base}/v1/chat/completions");
+        let first=client.post(&url).json(&body).send().await.unwrap();
+        assert_eq!(first.headers().get("x-routed-via").and_then(|value|value.to_str().ok()),Some("A/a-model"));
+        shared.metrics.write().await.events.insert(0,RouteEvent{at:Utc::now(),provider:"A".into(),model:"a-model".into(),status:"上游失败".into(),success:false,..Default::default()});
+        let second=client.post(&url).json(&body).send().await.unwrap();
+        assert_eq!(second.headers().get("x-routed-via").and_then(|value|value.to_str().ok()),Some("B/b-model"));
+    }
+
+    #[tokio::test]
+    async fn auto_times_out_a_hanging_candidate(){
+        let upstream=spawn(mock_variants()).await;
+        let mut config=config_with(vec![routed_provider("Slow",&upstream,"slow-model","/slow/chat/completions"),routed_provider("Fast",&upstream,"fast-model","/b/chat/completions")]);
+        config.timeout_secs=1;
+        let (base,shared)=spawn_app(config).await;
+        let started=Instant::now();
+        let response=reqwest::Client::new().post(format!("{base}/v1/chat/completions")).json(&json!({"model":"auto","messages":[{"role":"user","content":"hi"}]})).send().await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(response.headers().get("x-routed-via").and_then(|value|value.to_str().ok()),Some("Fast/fast-model"));
+        assert!(started.elapsed()<Duration::from_secs(5));
+        let metrics=shared.metrics.read().await;assert!(metrics.failed_attempts>=1);assert!(metrics.successful>=1);
     }
 }
